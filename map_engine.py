@@ -24,9 +24,12 @@ from chaos_engine import (
     ChaosError, clean, downsample_idx, fnum, kaplan_yorke, parse_params, run_with_timeout,
 )
 
-MAX_ITER = 500_000
+MAX_ITER = 50_000_000  # yalnızca bellek koruması
+BIF_BLOCK_MAP = 1000
 MAX_BIF_WORK_MAP = 60_000_000
 BOUND = 1e10
+
+import progress  # noqa: E402
 
 
 def classify_fixed_point(eigs: np.ndarray, tol: float = 1e-7) -> tuple[str, bool, int]:
@@ -303,19 +306,37 @@ class DiscreteMap:
         return results, method
 
     # ---------------------------------------------------------------- Lyapunov
-    def lyapunov(self, ic: list[float], n: int, transient: int) -> dict[str, Any]:
+    def lyapunov(self, ic: list[float], n: int, transient: int, resume: dict[str, Any] | None = None) -> dict[str, Any]:
+        """QR yöntemi. resume = {n_done, x, Q, sums}: önceki hesaptan devam, yeni toplam N'ye uzatır."""
         d = self.dim
-        x = np.asarray(ic, dtype=float)
+        i0 = 0
+        if resume is not None:
+            try:
+                x = np.asarray(resume["x"], dtype=float)
+                Q0 = np.asarray(resume["Q"], dtype=float).reshape(d, d)
+                sums0 = np.asarray(resume["sums"], dtype=float)
+                i0 = int(resume["n_done"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ChaosError("Lyapunov devam durumu geçersiz.") from exc
+            if x.shape != (d,) or sums0.shape != (d,):
+                raise ChaosError("Lyapunov devam durumu bu sisteme uymuyor.")
+            if n <= i0:
+                raise ChaosError(f"Yeni N ({n}) mevcut iterasyondan ({i0}) büyük olmalı.")
+            transient = 0
+        else:
+            x = np.asarray(ic, dtype=float)
         with np.errstate(all="ignore"):
             for _ in range(transient):
                 x = self.F(x)
                 if not np.all(np.isfinite(x)) or np.max(np.abs(x)) > BOUND:
                     return self._lyap_div()
-            Q = np.eye(d)
-            sums = np.zeros(d)
+            Q = np.eye(d) if resume is None else Q0
+            sums = np.zeros(d) if resume is None else sums0.copy()
             hist_n, hist = [], []
-            every = max(1, n // 1500)
-            for i in range(1, n + 1):
+            every = max(1, (n - i0) // 1500)
+            for i in range(i0 + 1, n + 1):
+                if i % 5000 == 0:
+                    progress.report((i - i0) / (n - i0))
                 J = self.jac(x)
                 Q, R = np.linalg.qr(J @ Q)
                 dg = np.diag(R)
@@ -334,6 +355,9 @@ class DiscreteMap:
         tol = max(0.002, 3.0 / math.sqrt(n), 3 * fluct) if d > 1 else max(0.001, 2 * fluct)
         ls = sorted(lam.tolist(), reverse=True)
         return {
+            "resume": {"n_done": int(n), "x": [float(v) for v in x], "Q": [float(v) for v in Q.ravel()],
+                       "sums": [float(v) for v in sums]},
+            "from_t": i0 if resume is not None else None,
             "exponents": [fnum(v, 6) for v in ls],
             "sum": fnum(float(np.sum(lam)), 6),
             "kaplan_yorke": fnum(kaplan_yorke(ls), 6),
@@ -397,14 +421,37 @@ class DiscreteMap:
             raise ChaosError(f"'{param}' parametresi sistemde tanımlı değil.")
         if var not in self.var_names:
             raise ChaosError(f"'{var}' durum değişkeni sistemde yok.")
-        if not (2 <= steps <= 3000):
-            raise ChaosError("Adım sayısı 2 ile 3000 arasında olmalı.")
+        if steps < 2:
+            raise ChaosError("Adım sayısı en az 2 olmalı.")
         if p_max <= p_min:
             raise ChaosError("Parametre aralığı geçersiz (max > min olmalı).")
-        if keep < 1 or keep > 2000:
-            raise ChaosError("Kaydedilen iterasyon 1–2000 arasında olmalı.")
-        if (transient + keep) * steps > MAX_BIF_WORK_MAP:
-            raise ChaosError("Tarama çok büyük; adım, geçici rejim veya kayıt sayısını azaltın.")
+        if keep < 1:
+            raise ChaosError("Kaydedilen iterasyon en az 1 olmalı.")
+        if steps > BIF_BLOCK_MAP:  # parametre blokları: bellek sabit
+            pv_all = np.linspace(p_min, p_max, steps)
+            out = {"param": param, "var": var, "p": [], "maxima": [], "p_values": [], "lambda_max": [] if lyap else None,
+                   "diverged": [], "n_points": 0, "max_per_param": keep}
+            for s0 in range(0, steps, BIF_BLOCK_MAP):
+                blk = pv_all[s0:s0 + BIF_BLOCK_MAP]
+                n = max(2, blk.size)
+                hi = float(blk[-1]) if blk.size > 1 else float(blk[0]) + 1e-12
+                with progress.span(s0 / steps, min(1.0, (s0 + blk.size) / steps)):
+                    r = self.bifurcation(param, float(blk[0]), hi, n, var, ic, transient, keep, lyap)
+                if blk.size == 1:
+                    p0 = r["p_values"][0]
+                    idx = [i for i, p in enumerate(r["p"]) if p == p0]
+                    r["p"], r["maxima"] = [r["p"][i] for i in idx], [r["maxima"][i] for i in idx]
+                    r["p_values"] = r["p_values"][:1]
+                    if lyap:
+                        r["lambda_max"] = r["lambda_max"][:1]
+                    r["diverged"] = [d for d in r["diverged"] if d == p0]
+                    r["n_points"] = len(idx)
+                for k in ("p", "maxima", "p_values", "diverged"):
+                    out[k].extend(r[k])
+                if lyap:
+                    out["lambda_max"].extend(r["lambda_max"])
+                out["n_points"] += r["n_points"]
+            return out
         names = list(self.params.keys())
         psyms = [self.param_syms[k] for k in names]
         f = sp.lambdify((*self.vars, *psyms), self.exprs, modules="numpy", cse=True)
@@ -422,6 +469,8 @@ class DiscreteMap:
         sums = np.zeros((M, d))
         with np.errstate(all="ignore"):
             for i in range(transient + keep):
+                if i % 100 == 0:
+                    progress.report(i / (transient + keep))
                 if lyap and i >= transient:
                     Jr = Jf(*X, *pargs)
                     Jm = np.empty((M, d, d))
@@ -475,14 +524,12 @@ class DiscreteMap:
                 raise ChaosError(f"'{v}' durum değişkeni sistemde yok.")
         if self.dim >= 2 and var_a == var_b:
             raise ChaosError("Havza için iki farklı değişken seçin.")
-        if not (10 <= res <= 600):
-            raise ChaosError("Çözünürlük 10 ile 600 arasında olmalı.")
+        if res < 10:
+            raise ChaosError("Çözünürlük en az 10 olmalı.")
         if a_range[1] <= a_range[0] or (self.dim >= 2 and b_range[1] <= b_range[0]):
             raise ChaosError("Havza aralığı geçersiz (max > min olmalı).")
         rows = res if self.dim >= 2 else 1
         M = res * rows
-        if n_iter * M > MAX_BIF_WORK_MAP * 2:
-            raise ChaosError("Havza hesabı çok büyük; çözünürlüğü veya iterasyonu azaltın.")
         av = np.linspace(a_range[0], a_range[1], res)
         bv = np.linspace(b_range[0], b_range[1], rows) if self.dim >= 2 else np.array([0.0])
         A, B = np.meshgrid(av, bv)
@@ -495,6 +542,8 @@ class DiscreteMap:
         s2 = np.zeros((self.dim, M))
         with np.errstate(all="ignore"):
             for i in range(n_iter):
+                if i % 50 == 0:
+                    progress.report(i / n_iter)
                 X = self.F_vec(X)
                 bad = ~np.all(np.isfinite(X), axis=0) | (np.max(np.abs(X), axis=0) > 1e6)
                 if np.any(bad):
@@ -649,9 +698,15 @@ def map_full_analysis(
         "warning": "Yörünge ıraksadı (|x| > 1e10)." if diverged else None,
         "n_points": int(len(orbit)),
         "transient": transient,
+        "final": [int(len(orbit) - 1), [float(v) for v in orbit[-1]]] if len(orbit) and np.all(np.isfinite(orbit[-1])) else None,
     }
+    progress.report(0.3)
     bfly = m.butterfly(ic, min(n_iter, 2000), delta0, orbit)
-    lyap = m.lyapunov(ic, lyap_n, transient) if compute_lyapunov else None
+    lyap = None
+    if compute_lyapunov:
+        with progress.span(0.35, 0.85):
+            lyap = m.lyapunov(ic, lyap_n, transient)
+    progress.report(0.88)
     spectrum = power_spectrum(finite, 1.0, m.var_names, discard_frac=min(0.5, transient / max(1, len(finite))))
     fractal = fractal_analysis(att) if not diverged else {
         "correlation": {"available": False, "reason": "diverged"},
@@ -674,6 +729,182 @@ def map_full_analysis(
         "variables": m.var_names,
         "dimension": m.dim,
     }
+
+
+
+def _map_start(m: "DiscreteMap", initial, from_n, from_state):
+    if from_state is not None:
+        if len(from_state) != m.dim or from_n is None:
+            raise ChaosError("Devam durumu geçersiz.")
+        return np.asarray(from_state, dtype=float), int(from_n)
+    if len(initial) < m.dim:
+        raise ChaosError(f"{m.dim} adet başlangıç koşulu gerekli.")
+    return np.asarray(initial[: m.dim], dtype=float), 0
+
+
+def _bad(v: np.ndarray) -> bool:
+    return (not np.all(np.isfinite(v))) or float(np.max(np.abs(v))) > BOUND
+
+
+def map_window(
+    equations: list[str], params: str, initial: list[float], n_start: int, n_end: int,
+    from_n: int | None = None, from_state: list[float] | None = None, max_points: int = 12000,
+    outputs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Yörünge [n_start, n_end] iterasyon aralığında: seri / faz / spektrum / fraktal (gerekirse devam)."""
+    from chaos_engine import WIN_SEG_PTS, WindowAccumulator, _parse_outputs, _thin_checkpoints
+
+    m = DiscreteMap(equations, params)
+    x, n = _map_start(m, initial, from_n, from_state)
+    n_start, n_end = int(n_start), int(n_end)
+    if n_end <= n_start:
+        raise ChaosError("n_bitiş, n_başlangıç'tan büyük olmalı.")
+    if n_start < n:
+        raise ChaosError("n_başlangıç, devam noktasından küçük olamaz.")
+    outs = _parse_outputs(outputs)
+    total = max(1, n_end - n)
+    n_total = n_end - n_start + 1
+    max_points = int(max(1000, min(200_000, max_points)))
+    acc = WindowAccumulator(m.dim, n_total, max_points, outs, "stride")
+    seg = acc.seg_pts()
+    cps: list = []
+    warn = None
+    F = m.F
+    n0 = n
+    with np.errstate(all="ignore"):
+        while n < n_start and warn is None:
+            stop = min(n_start, n + WIN_SEG_PTS)
+            while n < stop:
+                x = F(x)
+                n += 1
+                if _bad(x):
+                    warn = f"Yörünge n = {n} iterasyonunda ıraksadı (|x| > 1e10)."
+                    break
+            if warn is None:
+                cps.append([n, x.tolist()])
+            progress.report((n - n0) / total)
+    k_done = 0
+    cp_step = max(1, n_total // 200)
+    with np.errstate(all="ignore"):
+        while warn is None and k_done < n_total:
+            L = min(seg, n_total - k_done)
+            buf = np.empty((L, m.dim))
+            used = L
+            for j in range(L):
+                if k_done + j > 0:
+                    x = F(x)
+                    n += 1
+                buf[j] = x
+                if _bad(x):
+                    warn = f"Yörünge n = {n} iterasyonunda ıraksadı (|x| > 1e10)."
+                    used = j + 1
+                    break
+            tt = np.arange(n_start + k_done, n_start + k_done + used, dtype=float)
+            acc.add(tt, buf[:used], k_done)
+            for j in range((-k_done) % cp_step, used, cp_step):
+                if np.all(np.isfinite(buf[j])):
+                    cps.append([int(tt[j]), buf[j].tolist()])
+            k_done += used
+            progress.report((n - n0) / total)
+    out = acc.finish(m.var_names, 1.0)
+    out.update({
+        "kind": "map", "variables": m.var_names, "t_start": n_start, "t_end": n_end, "dt": 1,
+        "outputs": sorted(outs), "n_points": int(k_done), "checkpoints": _thin_checkpoints(cps),
+        "final": [int(n), [float(v) for v in x]] if warn is None else None,
+        "diverged": warn is not None, "warning": warn, "from_t": n0,
+    })
+    return out
+
+
+def map_butterfly_window(
+    equations: list[str], params: str, initial: list[float], delta0: float, n_start: int, n_end: int,
+    from_n: int | None = None, from_state: list[float] | None = None, from_state2: list[float] | None = None,
+    max_points: int = 8000,
+) -> dict[str, Any]:
+    """Harita kelebek etkisi penceresi: x₀ ve x₀+δ₀ yörüngeleri [n_start, n_end]."""
+    from chaos_engine import WIN_SEG_PTS, _thin_checkpoints, minmax_decimate
+
+    m = DiscreteMap(equations, params)
+    if from_state is not None and from_state2 is not None:
+        if len(from_state) != m.dim or len(from_state2) != m.dim or from_n is None:
+            raise ChaosError("Devam durumu geçersiz.")
+        x1, x2, n = np.asarray(from_state, float), np.asarray(from_state2, float), int(from_n)
+    else:
+        x1, n = _map_start(m, initial, None, None)
+        x2 = x1.copy()
+        x2[0] += delta0
+    n_start, n_end = int(n_start), int(n_end)
+    if n_end <= n_start or n_start < n:
+        raise ChaosError("Aralık geçersiz (n_başlangıç ≥ devam noktası, n_bitiş > n_başlangıç).")
+    n_total = n_end - n_start + 1
+    total = max(1, n_end - n)
+    max_points = int(max(1000, min(100_000, max_points)))
+    step = max(1, int(math.ceil(n_total / max_points)))
+    F = m.F
+    cps: list = []
+    warn = None
+    n0 = n
+    with np.errstate(all="ignore"):
+        while n < n_start:
+            x1, x2 = F(x1), F(x2)
+            n += 1
+            if _bad(x1) or _bad(x2):
+                warn = f"Yörünge n = {n} iterasyonunda ıraksadı."
+                break
+            if (n - n0) % WIN_SEG_PTS == 0:
+                cps.append([n, x1.tolist(), x2.tolist()])
+                progress.report((n - n0) / total)
+    T, B, P, LN = [], [], [], []
+    horizon = None
+    k = 0
+    cp_step = max(1, n_total // 200)
+    s1 = float(np.std(x1)) if m.dim > 1 else 0.0
+    with np.errstate(all="ignore", divide="ignore"):
+        while warn is None and k < n_total:
+            if k > 0:
+                x1, x2 = F(x1), F(x2)
+                n += 1
+                if _bad(x1) or _bad(x2):
+                    warn = f"Yörünge n = {n} iterasyonunda ıraksadı."
+                    break
+            d = float(np.linalg.norm(x1 - x2))
+            if horizon is None and d > 0.1 * (1 + s1):
+                horizon = n
+            if k % step == 0:
+                T.append(n); B.append(x1.copy()); P.append(x2.copy())
+            LN.append(math.log(d) if d > 0 else float("nan"))
+            if k % cp_step == 0:
+                cps.append([n, x1.tolist(), x2.tolist()])
+            k += 1
+            if k % 20000 == 0:
+                progress.report((n - n0) / total)
+    lt = np.arange(n_start, n_start + len(LN), dtype=float)
+    ln = np.asarray(LN)
+    bucket = int(math.ceil(len(ln) / (max_points // 2))) if len(ln) > max_points else 1
+    lt, ln = minmax_decimate(lt, ln, bucket) if bucket > 1 else (lt, ln)
+    Bm = np.asarray(B).reshape(-1, m.dim)
+    Pm = np.asarray(P).reshape(-1, m.dim)
+    return {
+        "kind": "map", "variables": m.var_names, "t_start": n_start, "t_end": n_end, "dt": 1, "delta0": delta0,
+        "t": [float(v) for v in T], "base": [clean(Bm[:, i]) for i in range(m.dim)],
+        "perturbed": [clean(Pm[:, i]) for i in range(m.dim)],
+        "ln_t": clean(lt), "ln_distance": clean(ln), "lambda_estimate": None,
+        "predictability_horizon": horizon, "n_points": int(k), "decimated": n_total > max_points, "bucket": step,
+        "checkpoints": _thin_checkpoints(cps),
+        "final": [int(n), [float(v) for v in x1], [float(v) for v in x2]] if warn is None and k else None,
+        "warning": warn, "from_t": n0,
+    }
+
+
+def map_lyapunov_extend(equations: list[str], params: str, n_total: int, resume: dict[str, Any] | None,
+                        initial: list[float] | None = None, transient: int = 0) -> dict[str, Any]:
+    m = DiscreteMap(equations, params)
+    if resume is None:
+        ic = [float(v) for v in (initial or [])[: m.dim]]
+        if len(ic) != m.dim:
+            raise ChaosError(f"{m.dim} adet başlangıç koşulu gerekli.")
+        return m.lyapunov(ic, n_total, transient)
+    return m.lyapunov([0.0] * m.dim, n_total, 0, resume=resume)
 
 
 def _merge(params: str, override: str) -> str:
@@ -712,7 +943,8 @@ def map_compare(keys: list[str]) -> dict[str, Any]:
     from analysis_tools import box_counting_dimension, correlation_dimension
 
     rows = []
-    for key in keys:
+    for ki, key in enumerate(keys):
+        progress.report(ki / max(1, len(keys)), key)
         p = MAP_PRESETS.get(key)
         if p is None:
             continue

@@ -110,6 +110,7 @@ async function api(path, body) {
   let data = null;
   try { data = await res.json(); } catch (e) { data = null; }
   if (!res.ok) {
+    if (res.status === 401 && typeof onAuthLost === "function") onAuthLost();
     let msg = `HTTP ${res.status}`;
     if (data && data.detail) {
       msg = Array.isArray(data.detail)
@@ -123,12 +124,49 @@ async function api(path, body) {
 
 /* ================================================================ görünüm şablonu */
 function T(key) { return `<span data-i18n="${key}"></span>`; }
+function bgSw() {
+  return `<label class="bg-toggle need-auth form-check form-switch small mt-2 mb-0 ps-0 d-inline-flex align-items-center gap-2"><input class="form-check-input bg-switch m-0" type="checkbox">${T("bgShort")}</label>`;
+}
 function numIn(id, label, attrs = "") {
   return `<label class="form-label" for="${id}">${label}</label><input id="${id}" type="number" step="any" class="form-control form-control-sm mono" ${attrs}>`;
 }
 function plotCard(id, cls, head = "") {
   return `<div class="card-lab">${head ? `<div class="card-head">${head}</div>` : ""}<div id="${id}" class="plot ${cls}"></div></div>`;
 }
+
+/* Sekme içi aralık kartı: [başlangıç, bitiş] (+Δt), ◀ ▶, tam (ana analiz) — sekme kendi hesabını yapar. */
+function rangeCardHTML(p, key, ode, headKey, opts = {}) {
+  const res = opts.res === false ? "" : `<div class="col-6 col-md-2"><label class="form-label" for="${p}-${key}-res">${T("trRes")}</label>
+      <select id="${p}-${key}-res" class="form-select form-select-sm"><option value="4000">4 000</option><option value="12000" selected>12 000</option><option value="30000">30 000</option><option value="80000">80 000</option></select></div>`;
+  return `<div class="card-lab range-card ${opts.cls || "mb-3"}">
+    <div class="card-head d-flex justify-content-between flex-wrap gap-2"><span>${T(headKey)}</span><span class="badge-lab" id="${p}-${key}-badge" data-i18n="trFull"></span></div>
+    <form id="${p}-${key}-form" class="row g-2 align-items-end" novalidate>
+      <div class="col-6 col-md-2">${numIn(`${p}-${key}-a`, ode ? T("trStart") : T("trStartN"), ode ? 'min="0"' : 'min="0" step="1"')}</div>
+      <div class="col-6 col-md-2">${numIn(`${p}-${key}-b`, ode ? T("trEnd") : T("trEndN"), ode ? 'min="0"' : 'min="1" step="1"')}</div>
+      ${ode ? `<div class="col-6 col-md-1">${numIn(`${p}-${key}-dt`, "Δt", 'min="0"')}</div>` : ""}
+      ${res}
+      <div class="col-12 col-md d-flex gap-1 flex-wrap">
+        <button type="submit" id="${p}-${key}-btn" class="btn btn-analyze btn-sm"><span class="spinner-border spinner-border-sm me-1 d-none" role="status"></span>${T("trGo")}</button>
+        <button type="button" id="${p}-${key}-prev" class="btn btn-outline-info btn-sm" data-i18n-title="trPrevTitle">◀</button>
+        <button type="button" id="${p}-${key}-next" class="btn btn-outline-info btn-sm" data-i18n-title="trNextTitle">▶</button>
+        <button type="button" id="${p}-${key}-full" class="btn btn-outline-secondary btn-sm" data-i18n="trMainBtn"></button>
+      </div>
+    </form>
+    ${bgSw()}
+    <div class="detail mt-2" id="${p}-${key}-info" data-i18n="${opts.info || "segInfo"}"></div>
+  </div>`;
+}
+
+/* Sekme anahtarı → sonuç yuvası / istenen çıktı / yeniden çizim */
+const SEGS = {
+  tr: { slot: "tsr", outputs: ["ts"], render: "plotTimeSeries", task: "window" },
+  ph: { slot: "phw", outputs: ["phase"], render: "plotPhase", task: "window" },
+  sw: { slot: "spw", outputs: ["spectrum"], render: "plotSpectrum", task: "window" },
+  fw: { slot: "fdw", outputs: ["fractal"], render: "renderFractal", task: "window" },
+  bw: { slot: "bfw", render: "plotButterfly", task: "butterfly" },
+};
+const SEG_SLOTS = ["tsr", "phw", "spw", "fdw", "bfw"];
+const ALL_SLOTS = ["result", "bif", "pc", "basin", "cmp", ...SEG_SLOTS];
 
 function buildView(kind) {
   const p = kind === "ode" ? "o" : "m";
@@ -191,6 +229,8 @@ function buildView(kind) {
         <span class="spinner-border spinner-border-sm me-2 d-none" role="status"></span>${T("analyzeBtn")}
       </button>
       <div id="${p}-status" class="status-line" data-i18n="ready"></div>
+      <div class="bg-toggle need-auth form-check form-switch mt-2"><input class="form-check-input bg-switch" type="checkbox" id="${p}-bg"><label class="form-check-label small" for="${p}-bg">${T("bgRun")}</label></div>
+      <div class="hint need-guest mt-1" data-i18n="guestHint"></div>
     </form>
   </aside>`;
 
@@ -230,6 +270,7 @@ function buildView(kind) {
           <div class="form-check form-switch m-0"><input class="form-check-input" type="checkbox" id="${p}-show-eq" checked><label class="form-check-label small" for="${p}-show-eq">${T("equilibria")}</label></div>
         </div>
       </div>
+      ${rangeCardHTML(p, "ph", true, "phHead")}
       ${plotCard(`${p}-plot-3d`, "plot-tall")}
       <div class="row g-3 mt-0 need-3">
         <div class="col-xl-4 col-md-6">${plotCard(`${p}-plot-p1`, "plot-sq")}</div>
@@ -247,6 +288,7 @@ function buildView(kind) {
           <div class="form-check form-switch m-0"><input class="form-check-input" type="checkbox" id="${p}-color-time" checked><label class="form-check-label small" for="${p}-color-time">${T("colorByIter")}</label></div>
         </div>
       </div>
+      ${rangeCardHTML(p, "ph", false, "phHeadMap")}
       ${plotCard(`${p}-plot-main`, "plot-tall")}
       <div class="row g-3 mt-0">
         <div class="col-xl-6">${plotCard(`${p}-plot-a`, "plot-sq")}</div>
@@ -257,7 +299,7 @@ function buildView(kind) {
       <div class="col-6 col-md-2"><label class="form-label" for="${p}-bif-param">${T("ctrlParam")}</label><select id="${p}-bif-param" class="form-select form-select-sm mono"></select></div>
       <div class="col-6 col-md-1">${numIn(`${p}-bif-min`, "min")}</div>
       <div class="col-6 col-md-1">${numIn(`${p}-bif-max`, "max")}</div>
-      <div class="col-6 col-md-1">${numIn(`${p}-bif-steps`, T("steps"), 'min="2" max="2000"')}</div>
+      <div class="col-6 col-md-1">${numIn(`${p}-bif-steps`, T("steps"), 'min="2"')}</div>
       <div class="col-6 col-md-1"><label class="form-label" for="${p}-bif-var">${T("maxVar")}</label><select id="${p}-bif-var" class="form-select form-select-sm mono"></select></div>
       <div class="col-6 col-md-2">${numIn(`${p}-bif-tr`, T("transientDiscard"), 'min="0"')}</div>
       <div class="col-6 col-md-1">${numIn(`${p}-bif-tt`, T("totalT"), 'min="0"')}</div>
@@ -265,10 +307,10 @@ function buildView(kind) {
       <div class="col-6 col-md-2"><label class="form-label" for="${p}-bif-param">${T("ctrlParam")}</label><select id="${p}-bif-param" class="form-select form-select-sm mono"></select></div>
       <div class="col-6 col-md-1">${numIn(`${p}-bif-min`, "min")}</div>
       <div class="col-6 col-md-1">${numIn(`${p}-bif-max`, "max")}</div>
-      <div class="col-6 col-md-1">${numIn(`${p}-bif-steps`, T("steps"), 'min="2" max="3000"')}</div>
+      <div class="col-6 col-md-1">${numIn(`${p}-bif-steps`, T("steps"), 'min="2"')}</div>
       <div class="col-6 col-md-1"><label class="form-label" for="${p}-bif-var">${T("variable")}</label><select id="${p}-bif-var" class="form-select form-select-sm mono"></select></div>
       <div class="col-6 col-md-2">${numIn(`${p}-bif-tr`, T("transientIter"), 'min="0"')}</div>
-      <div class="col-6 col-md-2">${numIn(`${p}-bif-keep`, T("keptIter"), 'min="1" max="2000"')}</div>`;
+      <div class="col-6 col-md-2">${numIn(`${p}-bif-keep`, T("keptIter"), 'min="1"')}</div>`;
 
   const pcTab = ode ? `
     <div class="tab-pane fade" id="${p}-tab-pc" role="tabpanel">
@@ -284,6 +326,11 @@ function buildView(kind) {
           <div class="col-6 col-md-2">${numIn(`${p}-pc-tmax`, T("totalT"), 'min="0"')}</div>
           <div class="col-12 col-md-3"><button type="submit" id="${p}-pc-btn" class="btn btn-analyze btn-sm w-100"><span class="spinner-border spinner-border-sm me-1 d-none" role="status"></span>${T("computeSection")}</button></div>
         </form>
+        <div class="row g-2 align-items-end mt-1">
+          <div class="col-6 col-md-2">${numIn(`${p}-pc-ext`, T("pcExt"), 'min="0"')}</div>
+          <div class="col-6 col-md-3"><button type="button" id="${p}-pc-cont" class="btn btn-outline-info btn-sm w-100"><span class="spinner-border spinner-border-sm me-1 d-none" role="status"></span>${T("pcCont")}</button></div>
+        </div>
+        ${bgSw()}
         <div class="detail mt-2" id="${p}-pc-info" data-i18n="pcInfo"></div>
       </div>
       <div class="toolbar mt-3">
@@ -317,6 +364,7 @@ function buildView(kind) {
           <div class="col-12 col-md-2"><label class="form-label" for="${p}-bs-override">${T("paramOverride")}</label><input id="${p}-bs-override" class="form-control form-control-sm mono" spellcheck="false" placeholder="rho=20"></div>
           <div class="col-12 col-md-1"><button type="submit" id="${p}-bs-btn" class="btn btn-analyze btn-sm w-100"><span class="spinner-border spinner-border-sm me-1 d-none" role="status"></span>${T("compute")}</button></div>
         </form>
+        ${bgSw()}
         <div class="detail mt-2" id="${p}-bs-info" data-i18n="${ode ? "basinInfoOde" : "basinInfoMap"}"></div>
       </div>
       <div class="row g-3 mt-0">
@@ -332,12 +380,14 @@ function buildView(kind) {
           <div class="form-check form-switch m-0"><input class="form-check-input" type="checkbox" id="${p}-sp-logf"><label class="form-check-label small" for="${p}-sp-logf">${T("logFreq")}</label></div></div>
         <div class="chips" id="${p}-sp-chips"></div>
       </div>
+      ${rangeCardHTML(p, "sw", ode, ode ? "swHead" : "swHeadMap", { res: false, info: "swInfo" })}
       ${plotCard(`${p}-plot-sp`, "plot-tall", `${T("psdHead")} <span data-tex="S(f)\\;[\\mathrm{dB}]"></span>`)}
       <div class="card-lab mt-3 method-note"><div class="card-head">${T("method")}</div><div class="detail" data-i18n-html="${ode ? "specMethodOde" : "specMethodMap"}"></div></div>
     </div>`;
 
   const fracTab = `
     <div class="tab-pane fade" id="${p}-tab-frac" role="tabpanel">
+      ${rangeCardHTML(p, "fw", ode, ode ? "fwHead" : "fwHeadMap", { res: false, info: "fwInfo" })}
       <div class="row g-3">
         <div class="col-xl-4"><div class="card-lab h-100"><div class="card-head">${T("fractalDims")}</div>
           <table class="table table-sm table-lab mb-2"><tbody id="${p}-fd-table"><tr><td class="text-secondary-lab" data-i18n="waiting"></td></tr></tbody></table>
@@ -360,6 +410,7 @@ function buildView(kind) {
           <button type="button" class="btn btn-outline-info btn-sm" id="${p}-cmp-none" data-i18n="selectNone"></button>
           <button type="button" id="${p}-cmp-btn" class="btn btn-analyze btn-sm"><span class="spinner-border spinner-border-sm me-1 d-none" role="status"></span>${T("cmpRun")}</button>
         </div>
+        ${bgSw()}
         <div class="detail mt-2" id="${p}-cmp-info" data-i18n="cmpInfo"></div>
       </div>
       <div class="card-lab mt-3 scroll-x"><table class="table table-sm table-lab mb-0" id="${p}-cmp-table"></table></div>
@@ -379,7 +430,27 @@ function buildView(kind) {
     <div class="tab-content lab-content" id="${p}-content">
       <div class="tab-pane fade show active" id="${p}-tab-phase" role="tabpanel">${phaseTab}</div>
       <div class="tab-pane fade" id="${p}-tab-time" role="tabpanel">
-        ${plotCard(`${p}-plot-ts`, "plot-tall", T(ode ? "timeSeries" : "orbitSeries"))}
+        <div class="card-lab range-card">
+          <div class="card-head d-flex justify-content-between flex-wrap gap-2"><span>${T(ode ? "trHead" : "trHeadMap")}</span><span class="badge-lab" id="${p}-tr-badge" data-i18n="trFull"></span></div>
+          <form id="${p}-tr-form" class="row g-2 align-items-end" novalidate>
+            <div class="col-6 col-md-2">${numIn(`${p}-tr-a`, ode ? T("trStart") : T("trStartN"), ode ? 'min="0"' : 'min="0" step="1"')}</div>
+            <div class="col-6 col-md-2">${numIn(`${p}-tr-b`, ode ? T("trEnd") : T("trEndN"), ode ? 'min="0"' : 'min="1" step="1"')}</div>
+            ${ode ? `<div class="col-6 col-md-1">${numIn(`${p}-tr-dt`, "Δt", 'min="0"')}</div>` : ""}
+            <div class="col-6 col-md-2"><label class="form-label" for="${p}-tr-res">${T("trRes")}</label>
+              <select id="${p}-tr-res" class="form-select form-select-sm"><option value="6000">6 000</option><option value="12000" selected>12 000</option><option value="30000">30 000</option><option value="80000">80 000</option></select></div>
+            <div class="col-12 col-md-5 d-flex gap-1 flex-wrap">
+              <button type="submit" id="${p}-tr-btn" class="btn btn-analyze btn-sm"><span class="spinner-border spinner-border-sm me-1 d-none" role="status"></span>${T("trGo")}</button>
+              <button type="button" id="${p}-tr-prev" class="btn btn-outline-info btn-sm" data-i18n-title="trPrevTitle">◀</button>
+              <button type="button" id="${p}-tr-next" class="btn btn-outline-info btn-sm" data-i18n-title="trNextTitle">▶</button>
+              <button type="button" id="${p}-tr-full" class="btn btn-outline-secondary btn-sm" data-i18n="trFullBtn"></button>
+              <div class="form-check form-switch m-0 ms-1 align-self-center"><input class="form-check-input" type="checkbox" id="${p}-tr-refine" checked><label class="form-check-label small" for="${p}-tr-refine">${T("trRefine")}</label></div>
+            </div>
+          </form>
+          ${bgSw()}
+          <div class="detail mt-2" id="${p}-tr-info" data-i18n="${ode ? "trInfoIdle" : "trInfoIdleMap"}"></div>
+        </div>
+        ${plotCard(`${p}-plot-ts`, "plot-tall", T(ode ? "timeSeries" : "orbitSeries")).replace('class="card-lab"', 'class="card-lab mt-3"')}
+        ${rangeCardHTML(p, "bw", ode, ode ? "bwHead" : "bwHeadMap", { cls: "mt-3", info: "bwInfo" })}
         <div class="toolbar mt-3">
           <div class="toolbar-group"><span class="toolbar-label">${T("butterflyVar")}</span><select id="${p}-bf-var" class="form-select form-select-sm axis-select"></select></div>
           <div class="chips" id="${p}-bf-chips"></div>
@@ -407,6 +478,20 @@ function buildView(kind) {
         ${plotCard(`${p}-plot-eig`, "plot-mid", T(ode ? "eigPlane" : "eigPlaneMap")).replace('class="card-lab"', 'class="card-lab mt-3"')}
       </div>
       <div class="tab-pane fade" id="${p}-tab-lyap" role="tabpanel">
+        <div class="card-lab range-card mb-3">
+          <div class="card-head">${T(ode ? "lxHead" : "lxHeadMap")}</div>
+          <form id="${p}-lx-form" class="row g-2 align-items-end" novalidate>
+            <div class="col-6 col-md-2">${numIn(`${p}-lx-T`, T(ode ? "lxNewT" : "lxNewN"), 'min="1"')}</div>
+            <div class="col-12 col-md d-flex gap-1 flex-wrap">
+              <button type="button" class="btn btn-outline-info btn-sm lx-mul" data-m="2">×2</button>
+              <button type="button" class="btn btn-outline-info btn-sm lx-mul" data-m="5">×5</button>
+              <button type="button" class="btn btn-outline-info btn-sm lx-mul" data-m="10">×10</button>
+              <button type="submit" id="${p}-lx-btn" class="btn btn-analyze btn-sm"><span class="spinner-border spinner-border-sm me-1 d-none" role="status"></span>${T("lxGo")}</button>
+            </div>
+          </form>
+          ${bgSw()}
+          <div class="detail mt-2" id="${p}-lx-info" data-i18n="lxInfo"></div>
+        </div>
         <div class="row g-3">
           <div class="col-xl-4"><div class="card-lab h-100"><div class="card-head">${T("lyapExps")}</div>
             <table class="table table-sm table-lab mb-2"><tbody id="${p}-lyap-table"><tr><td class="text-secondary-lab" data-i18n="waiting"></td></tr></tbody></table>
@@ -422,6 +507,7 @@ function buildView(kind) {
             ${bifForm}
             <div class="col-12 col-md-2"><button type="submit" id="${p}-bif-btn" class="btn btn-analyze btn-sm w-100"><span class="spinner-border spinner-border-sm me-1 d-none" role="status"></span>${T("startScan")}</button></div>
           </form>
+          ${bgSw()}
           <div class="detail mt-2" id="${p}-bif-info" data-i18n="${ode ? "bifInfoOde" : "bifInfoMap"}"></div>
         </div>
         ${plotCard(`${p}-plot-bif`, "plot-xl").replace('class="card-lab"', 'class="card-lab mt-3"')}
@@ -468,7 +554,7 @@ class Lab {
   alert(msg, kind = "error") {
     const box = this.$("alerts");
     const div = document.createElement("div");
-    div.className = "alert-lab" + (kind === "warn" ? " warn" : "");
+    div.className = "alert-lab" + (kind === "warn" ? " warn" : kind === "info" ? " info" : "");
     div.innerHTML = `<div>${escapeHtml(msg)}</div><button type="button" aria-label="×">×</button>`;
     div.querySelector("button").addEventListener("click", () => div.remove());
     box.appendChild(div);
@@ -647,22 +733,31 @@ class Lab {
       };
     } catch (err) { this.alert(err.message); return; }
     const btn = this.$("analyze-btn");
+    const tok = (this._runTok = (this._runTok || 0) + 1);
     setBusy(btn, true);
     this.$("status").removeAttribute("data-i18n");
     this.say("status", "statusRunning");
     this.$("content").classList.add("loading-veil");
     try {
-      const data = await api(`${this.base}/analyze`, payload);
+      const data = await runTask(this, `${this.kind}.analyze`, `${this.base}/analyze`, payload, "result", this.$("status"));
+      if (tok !== this._runTok) return; /* daha yeni bir istek başlatıldı */
+      data._sig = this.sigOf(payload);
       this.result = data;
+      SEG_SLOTS.forEach((k) => { this[k] = null; });
+      this.tsrStack = [];
+      this.suggestRange(true);
       this.renderAll();
       this.say("status", "statusDone", { s: data.elapsed.toFixed(2), n: data.trajectory.n_points });
       if (data.trajectory.warning) this.alert(trB(data.trajectory.warning), "warn");
     } catch (err) {
+      if (tok !== this._runTok) return;
       this.alert(err.message);
       this.say("status", "error");
     } finally {
-      setBusy(btn, false);
-      this.$("content").classList.remove("loading-veil");
+      if (tok === this._runTok) {
+        setBusy(btn, false);
+        this.$("content").classList.remove("loading-veil");
+      }
     }
   }
 
@@ -685,7 +780,7 @@ class Lab {
     this.$("bif-info").removeAttribute("data-i18n");
     this.say("bif-info", "scanRunning", { p: payload.param, a: payload.p_min, b: payload.p_max, n: payload.steps });
     try {
-      const data = await api(`${this.base}/bifurcation`, payload);
+      const data = await runTask(this, `${this.kind}.bifurcation`, `${this.base}/bifurcation`, payload, "bif", this.$("bif-info"));
       this.bif = data;
       this.plotBifurcation();
       const div = data.diverged.length ? t("divergedAt", { n: data.diverged.length }) : "";
@@ -712,7 +807,7 @@ class Lab {
     this.$("pc-info").removeAttribute("data-i18n");
     this.say("pc-info", "pcRunning");
     try {
-      const data = await api("/api/poincare", payload);
+      const data = await runTask(this, "ode.poincare", "/api/poincare", payload, "pc", this.$("pc-info"));
       this.pc = data;
       this.fillPcAxes();
       this.plotPoincare();
@@ -744,7 +839,7 @@ class Lab {
     info.removeAttribute("data-i18n");
     this.say("bs-info", "basinRunning", { n: payload.res * (this.dim > 1 ? payload.res : 1) });
     try {
-      const data = await api(`${this.base}/basin`, payload);
+      const data = await runTask(this, `${this.kind}.basin`, `${this.base}/basin`, payload, "basin", info);
       this.basin = data;
       this.plotBasin();
       this.say("bs-info", "basinDone", { s: data.elapsed.toFixed(2), k: data.attractors.length, d: fmt(100 * data.diverged_fraction, 3) });
@@ -763,7 +858,7 @@ class Lab {
     info.removeAttribute("data-i18n");
     this.say("cmp-info", "cmpRunning", { n: keys.length });
     try {
-      const data = await api(`${this.base}/compare`, { keys });
+      const data = await runTask(this, `${this.kind}.compare`, `${this.base}/compare`, { keys }, "cmp", info);
       this.cmp = data;
       this.renderCompare();
       this.say("cmp-info", "cmpDone", { s: data.elapsed.toFixed(2), n: data.rows.length });
@@ -865,8 +960,9 @@ class Lab {
     if (!d) return;
     const th = TH();
     const vars = d.variables;
-    const st = Object.fromEntries(vars.map((v, i) => [v, d.trajectory.states[i]]));
-    const tt = d.trajectory.t;
+    const W = this.phw && this.phw.phase && this.phw.variables.length === vars.length ? this.phw : null;
+    const st = Object.fromEntries(vars.map((v, i) => [v, W ? W.phase.states[i] : d.trajectory.states[i]]));
+    const tt = W ? W.phase.t : d.trajectory.t;
     const showEq = this.$("show-eq").checked;
     const byTime = this.$("color-time").checked;
     const eqs = this.eqPoints();
@@ -934,7 +1030,7 @@ class Lab {
     }
 
     // ---- ayrık harita
-    const n0 = Math.min(d.trajectory.transient || 0, Math.floor(tt.length / 2));
+    const n0 = W ? 0 : Math.min(d.trajectory.transient || 0, Math.floor(tt.length / 2));
     const post = (arr) => arr.slice(n0);
     const nIter = post(tt);
     const mk = (extra = {}) => ({ size: vars.length > 1 ? 2.5 : 4, opacity: 0.8, ...extra });
@@ -991,15 +1087,19 @@ class Lab {
 
   plotTimeSeries() {
     const d = this.result;
+    if (!d) return;
     const th = TH();
     const vars = d.variables;
     const n = vars.length;
-    const many = d.trajectory.t.length > 600;
+    const w = this.tsr && this.tsr.variables && this.tsr.variables.length === n ? this.tsr : null;
+    const xs = (i) => (w ? w.series[i].t : d.trajectory.t);
+    const ys = (i) => (w ? w.series[i].y : d.trajectory.states[i]);
+    const many = xs(0).length > 600;
     const traces = vars.map((v, i) => ({
-      type: this.ode ? "scatter" : "scattergl",
+      type: this.ode ? (xs(i).length > 40000 ? "scattergl" : "scatter") : "scattergl",
       mode: this.ode ? "lines" : (many ? "markers" : "lines+markers"),
       name: this.ode ? `${v}(t)` : `${v}ₙ`,
-      x: d.trajectory.t, y: d.trajectory.states[i],
+      x: xs(i), y: ys(i),
       xaxis: "x", yaxis: i === 0 ? "y" : `y${i + 1}`,
       line: { width: this.ode ? 1.3 : 0.8, color: th.c[v] }, marker: { size: many ? 2 : 4, color: th.c[v] },
     }));
@@ -1011,14 +1111,415 @@ class Lab {
     vars.forEach((v, i) => { layout[i === 0 ? "yaxis" : `yaxis${i + 1}`] = deepMerge(axisStyle(), { title: { text: this.ode ? `${v}(t)` : `${v}<sub>n</sub>` } }); });
     // N büyükse her alt grafik okunabilir kalsın diye yüksekliği büyüt
     this.$("plot-ts").style.height = `${Math.max(580, 150 * n)}px`;
-    Plotly.react(`${this.p}-plot-ts`, traces, layout, PLOT_CONFIG);
+    layout.uirevision = w ? `w${w.t_start}-${w.t_end}` : "full";
+    this._tsSilent = true;
+    const el = $(`${this.p}-plot-ts`);
+    Plotly.react(el, traces, layout, PLOT_CONFIG).then(() => {
+      this._tsSilent = false;
+      if (el.removeAllListeners) el.removeAllListeners("plotly_relayout");
+      el.on("plotly_relayout", (ev) => this.onTsRelayout(ev));
+    });
+    this.renderRangeBadge();
+  }
+
+  /* ------------------------------------------------------------ zaman aralığı inceleme */
+  sigOf(p) { return JSON.stringify([p.equations, p.params, p.initial, this.ode ? (p.method || "DOP853") : null]); }
+
+  suggestRange() {
+    const d = this.result;
+    if (!d) return;
+    const tEnd = this.ode ? d.trajectory.t[d.trajectory.t.length - 1] : d.trajectory.n_points - 1;
+    Object.keys(SEGS).forEach((key) => {
+      if (!this.$(`${key}-a`)) return;
+      if (this.$(`${key}-a`).value === "" || this.$(`${key}-b`).value === "") {
+        this.$(`${key}-a`).value = this.ode ? Number(tEnd.toPrecision(8)) : tEnd;
+        this.$(`${key}-b`).value = this.ode ? Number((2 * tEnd).toPrecision(8)) : 2 * tEnd;
+      }
+      if (this.ode && this.$(`${key}-dt`).value === "") this.$(`${key}-dt`).value = d.trajectory.dt || this.$("dt").value;
+    });
+    const L = d.lyapunov;
+    if (L && !L.diverged && L.t_total) this.$("lx-T").value = this.ode ? Number((2 * L.t_total).toPrecision(8)) : 2 * L.t_total;
+    if (this.ode && this.$("pc-ext").value === "") this.$("pc-ext").value = 1000;
+  }
+
+  renderRangeBadge(key = "tr") {
+    const b = this.$(`${key}-badge`);
+    if (!b) return;
+    b.removeAttribute("data-i18n");
+    const w = this[SEGS[key].slot];
+    const tl = this.ode ? "t" : "n";
+    const f = (v) => (this.ode ? fmt(v, 6) : Math.round(v).toLocaleString(nloc()));
+    b.textContent = w ? `${tl} ∈ [${f(w.t_start)}, ${f(w.t_end)}]${(key === "sw" ? (w.spectrum && w.spectrum.step > 1) : key !== "fw" && w.decimated) ? ` · ${this.ode && key === "tr" ? t("trDecim") : t("trDecimMap")}` : ""}` : t("trFull");
+    b.classList.toggle("on", !!w);
+  }
+
+  /* (t, durum) devam noktası: t ≤ a olan en geç kayıtlı nokta (ana yörünge + önceki pencereler) */
+  bestStart(a, sig) {
+    let best = null;
+    const d = this.result;
+    if (d && d._sig === sig) {
+      const T = d.trajectory.t;
+      let lo = 0, hi = T.length - 1, k = -1;
+      while (lo <= hi) { const m = (lo + hi) >> 1; if (T[m] <= a) { k = m; lo = m + 1; } else hi = m - 1; }
+      for (; k >= 0; k--) {
+        const st = d.trajectory.states.map((s) => s[k]);
+        if (st.every((v) => v !== null && Number.isFinite(v))) { best = { t: T[k], state: st }; break; }
+      }
+      const f = d.trajectory.final;
+      if (f && f[0] <= a && (!best || f[0] > best.t)) best = { t: f[0], state: f[1] };
+    }
+    if (this.cpsSig === sig) {
+      for (const [tc, st] of this.cps || []) {
+        if (tc <= a + 1e-12 && (!best || tc > best.t)) best = { t: tc, state: st };
+      }
+    }
+    return best;
+  }
+
+  addCps(sig, data) {
+    if (this.cpsSig !== sig) { this.cps = []; this.cpsSig = sig; }
+    const add = (cp) => { if (cp && cp[1] && cp[1].every((v) => Number.isFinite(v))) this.cps.push([cp[0], cp[1]]); };
+    (data.checkpoints || []).forEach(add);
+    add(data.final);
+    this.cps.sort((x, y) => x[0] - y[0]);
+    if (this.cps.length > 3000) this.cps = this.cps.filter((_, i) => i % 2 === 0 || i === this.cps.length - 1);
+  }
+
+  /* Kelebek için (t, x, x+δ) çift devam noktası */
+  bestPairStart(a, sig) {
+    let best = null;
+    const d = this.result;
+    if (d && d._sig === sig && d.butterfly) {
+      const b = d.butterfly, T = b.t;
+      for (let k = T.length - 1; k >= 0; k--) {
+        if (T[k] > a) continue;
+        const s1 = b.base.map((s) => s[k]), s2 = b.perturbed.map((s) => s[k]);
+        if (s1.concat(s2).every((v) => v !== null && Number.isFinite(v))) { best = { t: T[k], s1, s2 }; break; }
+      }
+    }
+    if (this.bfCpsSig === sig) {
+      for (const [tc, s1, s2] of this.bfCps || []) if (tc <= a + 1e-12 && (!best || tc > best.t)) best = { t: tc, s1, s2 };
+    }
+    return best;
+  }
+
+  addBfCps(sig, data) {
+    if (this.bfCpsSig !== sig) { this.bfCps = []; this.bfCpsSig = sig; }
+    const add = (cp) => { if (cp && cp[1] && cp[2]) this.bfCps.push(cp); };
+    (data.checkpoints || []).forEach(add);
+    add(data.final);
+    this.bfCps.sort((x, y) => x[0] - y[0]);
+    if (this.bfCps.length > 3000) this.bfCps = this.bfCps.filter((_, i) => i % 2 === 0);
+  }
+
+  runWindow(ev, range = null) { return this.runSeg(ev, "tr", range); }
+
+  /* Sekmenin kendi aralık hesabı: ana analiz yeniden çalışmaz; en yakın kayıtlı durumdan devam. */
+  async runSeg(ev, key, range = null) {
+    if (ev) ev.preventDefault();
+    this.clearAlerts();
+    const cfg = SEGS[key];
+    const isBf = cfg.task === "butterfly";
+    let payload, sig;
+    try {
+      const sys = this.collectSystem();
+      const method = this.ode ? this.$("method").value : null;
+      sig = this.sigOf({ ...sys, method });
+      let a = range ? range[0] : this.num(`${key}-a`, t("trStart"));
+      let b = range ? range[1] : this.num(`${key}-b`, t("trEnd"));
+      if (!this.ode) { a = Math.max(0, Math.floor(a)); b = Math.ceil(b); } else a = Math.max(0, a);
+      if (!(b > a)) throw new Error(t("trErrRange"));
+      const cur = this[cfg.slot];
+      const dt = this.ode ? (range && cur ? cur.dt : this.num(`${key}-dt`, "Δt")) : 1;
+      if (this.ode && !(dt > 0)) throw new Error(t("errNumber", { name: "Δt" }));
+      const resEl = this.$(`${key}-res`);
+      const maxp = resEl ? parseInt(resEl.value, 10) || 12000 : 12000;
+      if (isBf) {
+        const delta0 = this.num("delta0", "δ₀");
+        const st = this.bestPairStart(a, sig);
+        payload = this.ode
+          ? { ...sys, method, delta0, t_start: a, t_end: b, dt, max_points: Math.min(maxp, 100000), from_t: st ? st.t : null, from_state: st ? st.s1 : null, from_state2: st ? st.s2 : null }
+          : { ...sys, delta0, n_start: a, n_end: b, max_points: Math.min(maxp, 100000), from_n: st ? Math.round(st.t) : null, from_state: st ? st.s1 : null, from_state2: st ? st.s2 : null };
+        this[`_${key}From`] = st ? st.t : 0;
+      } else {
+        const st = this.bestStart(a, sig);
+        payload = this.ode
+          ? { ...sys, method, t_start: a, t_end: b, dt, max_points: maxp, outputs: cfg.outputs, from_t: st ? st.t : null, from_state: st ? st.state : null }
+          : { ...sys, n_start: a, n_end: b, max_points: maxp, outputs: cfg.outputs, from_n: st ? Math.round(st.t) : null, from_state: st ? st.state : null };
+        this[`_${key}From`] = st ? st.t : 0;
+      }
+      this[`_${key}Steps`] = ((b - this[`_${key}From`]) / dt) * (isBf ? 2 : 1);
+    } catch (err) { this.alert(err.message); return; }
+    const btn = this.$(`${key}-btn`);
+    setBusy(btn, true);
+    const info = this.$(`${key}-info`);
+    info.removeAttribute("data-i18n");
+    const from = this[`_${key}From`];
+    this.say(`${key}-info`, "trRunning", { f: fmt(from, 6) });
+    try {
+      const path = `${this.base}/${isBf ? "butterfly" : "window"}`;
+      const data = await runTask(this, `${this.kind}.${cfg.task}`, path, payload, cfg.slot, info, { autoBg: this[`_${key}Steps`] > 4e6 });
+      data._sig = sig;
+      data.zoomed = !!range;
+      if (isBf) this.addBfCps(sig, data); else this.addCps(sig, data);
+      if (key === "tr") {
+        if (range && this.tsr) { this.tsrStack = this.tsrStack || []; this.tsrStack.push(this.tsr); }
+        else if (!range) this.tsrStack = [];
+      }
+      this[cfg.slot] = data;
+      if (!range) { this.$(`${key}-a`).value = data.t_start; this.$(`${key}-b`).value = data.t_end; }
+      this[cfg.render]();
+      this.renderRangeBadge(key);
+      const pts = isBf ? data.t.length : key === "tr" ? data.series[0].t.length : key === "ph" ? data.phase.t.length : key === "sw" ? (data.spectrum.n_samples || 0) : (data.fractal.n_points || 0);
+      this.say(`${key}-info`, "trDone", { s: data.elapsed.toFixed(2), n: data.n_points, p: pts, f: fmt(from, 6) },
+        key === "tr" && data.decimated ? [this.ode ? "trDecimNote" : "trDecimNoteMap", { b: data.bucket }]
+          : key === "sw" && data.spectrum.step > 1 ? ["swStepNote", { b: data.spectrum.step }] : null);
+      if (data.warning) this.alert(trB(data.warning), "warn");
+    } catch (err) {
+      this.alert(err.message);
+      info.textContent = `${t("error")} ${err.message}`;
+    } finally { setBusy(btn, false); }
+  }
+
+  shiftSeg(key, dir) {
+    let a = parseFloat(this.$(`${key}-a`).value), b = parseFloat(this.$(`${key}-b`).value);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return;
+    const w = b - a;
+    a = Math.max(0, a + dir * w); b = a + w;
+    this.$(`${key}-a`).value = this.ode ? Number(a.toPrecision(10)) : Math.round(a);
+    this.$(`${key}-b`).value = this.ode ? Number(b.toPrecision(10)) : Math.round(b);
+    this.runSeg(null, key);
+  }
+
+  mainSeg(key) {
+    if (key === "tr") { this.fullSeries(); return; }
+    this[SEGS[key].slot] = null;
+    if (this.result) this[SEGS[key].render]();
+    this.renderRangeBadge(key);
+    this.$(`${key}-info`).removeAttribute("data-i18n");
+    this.say(`${key}-info`, { sw: "swInfo", fw: "fwInfo", bw: "bwInfo" }[key] || "segInfo");
+  }
+
+  /* ------------------------------------------------------------ Lyapunov devam */
+  async runLyapExtend(ev) {
+    if (ev) ev.preventDefault();
+    this.clearAlerts();
+    if (!this.result) { this.alert(t("lxNoBase")); return; }
+    const L0 = this.result.lyapunov;
+    const L = L0 && !L0.diverged && L0.resume ? L0 : null;   // devam durumu yoksa baştan hesapla
+    let payload;
+    try {
+      const sys = this.collectSystem();
+      if (L && this.result._sig && this.result._sig !== this.sigOf({ ...sys, method: this.ode ? this.$("method").value : null })) throw new Error(t("lxSysChanged"));
+      const T = this.num("lx-T", t(this.ode ? "lxNewT" : "lxNewN"));
+      if (L && !(T > L.t_total)) throw new Error(t("lxErrT", { t: L.t_total }));
+      if (!(T > 0)) throw new Error(t("errNumber", { name: t(this.ode ? "lxNewT" : "lxNewN") }));
+      if (L) {
+        payload = this.ode ? { equations: sys.equations, params: sys.params, t_total: T, dt: L.resume.dt || L.dt, resume: L.resume }
+          : { equations: sys.equations, params: sys.params, n_total: Math.round(T), resume: L.resume };
+      } else {
+        payload = this.ode ? { ...sys, t_total: T, dt: this.num("lyap-dt", "Lyapunov Δt"), transient: this.num("lyap-tr", t("transient")) }
+          : { ...sys, n_total: Math.round(T), transient: Math.round(this.num("transient", t("transientIter"))) };
+      }
+    } catch (err) { this.alert(err.message); return; }
+    setBusy(this.$("lx-btn"), true);
+    const info = this.$("lx-info");
+    info.removeAttribute("data-i18n");
+    const a = L ? L.t_total : 0;
+    this.say("lx-info", L ? "lxRunning" : "lxFresh", { a, b: this.ode ? payload.t_total : payload.n_total });
+    try {
+      const steps = this.ode ? (payload.t_total - a) / payload.dt : payload.n_total - a;
+      const data = await runTask(this, `${this.kind}.lyapunov`, `${this.base}/lyapunov/extend`, payload, "lyx", info, { autoBg: steps > (this.ode ? 2e6 : 2e7) });
+      if (this.mergeLyap(data)) this.say("lx-info", "lxDone", { s: data.elapsed.toFixed(2), t: data.t_total });
+    } catch (err) {
+      this.alert(err.message);
+      info.textContent = `${t("error")} ${err.message}`;
+    } finally { setBusy(this.$("lx-btn"), false); }
+  }
+
+  mergeLyap(x) {
+    if (!this.result || !x) return false;
+    if (x.diverged) { this.alert(trB(x.classification || t("lyapDiverged"))); return false; }
+    const fresh = x.from_t === null || x.from_t === undefined;
+    if (fresh) {   // baştan hesap: mevcut sonucu değiştir
+      this.result.lyapunov = x;
+      if (this.result.fractal) this.result.fractal.kaplan_yorke = x.kaplan_yorke;
+      this.renderLyapunov();
+      this.renderKPIs();
+      this.$("lx-T").value = this.ode ? Number((2 * x.t_total).toPrecision(8)) : 2 * x.t_total;
+      return true;
+    }
+    const L = this.result.lyapunov;
+    if (!L || !L.resume) return false;
+    const cur = this.ode ? L.resume.t : L.resume.n_done;
+    if (Math.abs(x.from_t - cur) > 1e-9 * Math.max(1, Math.abs(cur))) return false;
+    let time = L.time.concat(x.time);
+    let hist = L.history.map((h, i) => h.concat(x.history[i] || []));
+    if (time.length > 3000) {
+      const step = Math.ceil(time.length / 3000);
+      const keep = (_, k) => k % step === 0 || k === time.length - 1;
+      hist = hist.map((h) => h.filter(keep));
+      time = time.filter(keep);
+    }
+    Object.assign(L, { time, history: hist, exponents: x.exponents, sum: x.sum, kaplan_yorke: x.kaplan_yorke,
+      classification: x.classification, zero_tolerance: x.zero_tolerance, t_total: x.t_total, resume: x.resume });
+    if (this.result.fractal) this.result.fractal.kaplan_yorke = x.kaplan_yorke;
+    this.renderLyapunov();
+    this.renderKPIs();
+    this.$("lx-T").value = this.ode ? Number((2 * x.t_total).toPrecision(8)) : 2 * x.t_total;
+    return true;
+  }
+
+  /* ------------------------------------------------------------ Poincaré devam */
+  async runPoincareContinue() {
+    this.clearAlerts();
+    const pc = this.pc;
+    let payload;
+    try {
+      if (!pc || !pc.final) throw new Error(t("pcNoBase"));
+      const sys = this.collectSystem();
+      const ext = this.num("pc-ext", t("pcExt"));
+      if (!(ext > 0)) throw new Error(t("errNumber", { name: t("pcExt") }));
+      payload = { ...sys, plane_var: pc.plane_var, plane_value: pc.plane_value, direction: pc.direction,
+        t_transient: pc.final[0], t_max: pc.final[0] + ext, from_t: pc.final[0], from_state: pc.final[1] };
+    } catch (err) { this.alert(err.message); return; }
+    const btn = this.$("pc-cont");
+    setBusy(btn, true);
+    this.$("pc-info").removeAttribute("data-i18n");
+    this.say("pc-info", "pcContRunning", { a: fmt(payload.t_transient, 6), b: fmt(payload.t_max, 6) });
+    try {
+      const data = await runTask(this, "ode.poincare", "/api/poincare", payload, "pcx", this.$("pc-info"), { autoBg: payload.t_max - payload.t_transient > 2e5 });
+      if (this.mergePc(data)) this.say("pc-info", "pcContDone", { s: data.elapsed.toFixed(2), k: data.n_points, n: this.pc.n_points, t: fmt(this.pc.t_max, 6) });
+    } catch (err) {
+      this.alert(err.message);
+      this.$("pc-info").textContent = `${t("error")} ${err.message}`;
+    } finally { setBusy(btn, false); }
+  }
+
+  mergePc(x) {
+    const pc = this.pc;
+    if (!pc || !pc.final || !x || x.from_t === null || x.from_t === undefined || Math.abs(x.from_t - pc.final[0]) > 1e-9 * Math.max(1, pc.final[0])) return false;
+    const CAP = 400000;
+    Object.keys(pc.points).forEach((v) => { pc.points[v] = pc.points[v].concat(x.points[v] || []).slice(-CAP); });
+    pc.t = pc.t.concat(x.t).slice(-CAP);
+    pc.n_points = pc.t.length;
+    pc.final = x.final;
+    pc.t_max = x.t_max;
+    pc.diverged = x.diverged;
+    if (pc.t.length > 1) pc.mean_return_time = (pc.t[pc.t.length - 1] - pc.t[0]) / (pc.t.length - 1);
+    this.plotPoincare();
+    if (!x.final) this.alert(t(x.truncated ? "pcTrunc" : "pcEnded"), "warn");
+    return true;
+  }
+
+  shiftWindow(dir) {
+    let a = parseFloat(this.$("tr-a").value), b = parseFloat(this.$("tr-b").value);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return;
+    const w = b - a;
+    a = Math.max(0, a + dir * w); b = a + w;
+    this.$("tr-a").value = this.ode ? Number(a.toPrecision(10)) : Math.round(a);
+    this.$("tr-b").value = this.ode ? Number(b.toPrecision(10)) : Math.round(b);
+    this.runWindow();
+  }
+
+  fullSeries() {
+    this.tsr = null;
+    this.tsrStack = [];
+    this.plotTimeSeries();
+    this.$("tr-info").removeAttribute("data-i18n");
+    this.say("tr-info", this.ode ? "trInfoIdle" : "trInfoIdleMap");
+  }
+
+  /* Yakınlaştırınca: görünen veri seyreltilmişse seçilen aralık tam çözünürlükte yeniden hesaplanır. */
+  onTsRelayout(ev) {
+    if (this._tsSilent || !this.result) return;
+    if (ev["xaxis.autorange"]) {
+      if (this.tsr && this.tsr.zoomed) { this.tsr = this.tsrStack && this.tsrStack.length ? this.tsrStack.pop() : null; this.plotTimeSeries(); }
+      return;
+    }
+    let x0 = ev["xaxis.range[0]"], x1 = ev["xaxis.range[1]"];
+    if (x0 === undefined && Array.isArray(ev["xaxis.range"])) [x0, x1] = ev["xaxis.range"];
+    if (x0 === undefined || !this.$("tr-refine").checked) return;
+    const tr = this.result.trajectory;
+    const decimated = this.tsr ? this.tsr.decimated : tr.n_points > tr.t.length;
+    if (!decimated) return;
+    clearTimeout(this._zoomT);
+    this._zoomT = setTimeout(() => this.runWindow(null, [Math.max(0, Number(x0)), Number(x1)]), 450);
+  }
+
+  /* ------------------------------------------------------------ kayıt / geri yükleme */
+  captureState() {
+    const vals = {};
+    $(`view-${this.kind}`).querySelectorAll("input[id], select[id], textarea[id]").forEach((el) => {
+      if (el.type === "file") return;
+      vals[el.id] = el.type === "checkbox" ? el.checked : el.value;
+    });
+    const cmp = [...this.$("cmp-list").querySelectorAll("input:checked")].map((c) => c.value);
+    const pr = this.$("preset");
+    return { v: 1, kind: this.kind, dim: this.dim, values: vals, cmp, presetName: pr.value !== "custom" && this.presets[pr.value] ? this.presets[pr.value].name : null };
+  }
+
+  getResults() {
+    const out = {};
+    ALL_SLOTS.forEach((k) => { if (this[k]) out[k] = this[k]; });
+    return out;
+  }
+
+  restoreState(st) {
+    if (!st) return;
+    this._runTok = (this._runTok || 0) + 1; /* bekleyen otomatik analiz sonucu yok sayılsın */
+    setBusy(this.$("analyze-btn"), false);
+    this.$("content").classList.remove("loading-veil");
+    const vals = st.values || {};
+    const setAll = () => Object.entries(vals).forEach(([id, v]) => {
+      const el = $(id);
+      if (!el || el.type === "file" || id.endsWith("-bg")) return;
+      if (el.type === "checkbox") el.checked = !!v;
+      else if (el.tagName === "SELECT" && ![...el.options].some((o) => o.value === String(v))) return;
+      else el.value = v;
+    });
+    if (vals[`${this.p}-params`] !== undefined) this.$("params").value = vals[`${this.p}-params`];
+    this.setDim(st.dim || this.dim);
+    setAll();
+    this.fillVarSelectors();
+    this.fillBifSelectors();
+    if (this.ode) this.fillPcAxes();
+    setAll();
+    if (st.cmp) this.$("cmp-list").querySelectorAll("input").forEach((c) => { c.checked = st.cmp.includes(c.value); });
+    ALL_SLOTS.forEach((k) => { this[k] = null; });
+    this.tsrStack = [];
+    this.clearAlerts();
+  }
+
+  setResults(r) {
+    Object.entries(r || {}).forEach(([k, v]) => { if (ALL_SLOTS.includes(k)) this[k] = v; });
+    ["tsr", "phw", "spw", "fdw"].forEach((k) => { if (this[k] && this[k]._sig) this.addCps(this[k]._sig, this[k]); });
+    if (this.bfw && this.bfw._sig) this.addBfCps(this.bfw._sig, this.bfw);
+    if (r && r.lyx && this.result) this.mergeLyap(r.lyx);
+    if (r && r.pcx && this.pc) this.mergePc(r.pcx);
+    if (this.result) {
+      this.renderAll();
+      this.say("status", "statusRestored", { n: this.result.trajectory.n_points });
+    }
+    const restored = (id, obj) => { if (obj) { this.$(id).removeAttribute("data-i18n"); this.say(id, "statusRestored", { n: obj.n_points || (obj.rows ? obj.rows.length : 0) }); } };
+    if (this.bif) { this.plotBifurcation(); restored("bif-info", this.bif); }
+    if (this.pc) { this.fillPcAxes(); this.plotPoincare(); restored("pc-info", this.pc); }
+    if (this.basin) { this.plotBasin(); restored("bs-info", { n_points: this.basin.res * (this.basin.var_b ? this.basin.res : 1) }); }
+    if (this.cmp) { this.renderCompare(); restored("cmp-info", this.cmp); }
+    Object.entries(SEGS).forEach(([key, cfg]) => {
+      const w = this[cfg.slot];
+      if (!w) return;
+      this.$(`${key}-a`).value = w.t_start; this.$(`${key}-b`).value = w.t_end;
+      restored(`${key}-info`, w);
+      this.renderRangeBadge(key);
+    });
   }
 
   plotButterfly() {
     const d = this.result;
     if (!d) return;
     const th = TH();
-    const b = d.butterfly;
+    const b = this.bfw && this.bfw.variables && this.bfw.variables.length === d.variables.length ? this.bfw : d.butterfly;
     const v = this.$("bf-var").value || "x";
     const i = Math.max(0, d.variables.indexOf(v));
     const tl = this.ode ? "t" : "n";
@@ -1029,7 +1530,7 @@ class Lab {
       { type: "scatter", mode, name: `${v} · x₀+δ₀`, x: b.t, y: b.perturbed[i], line: { width: 1.4, color: th.pink, dash: "dot" } },
     ], baseLayout({ xaxis: ax(tl), yaxis: ax(this.ode ? `${v}(t)` : `${v}<sub>n</sub>`), legend: { orientation: "h", y: 1.14, x: 0 }, margin: { t: 36 } }), PLOT_CONFIG);
 
-    const traces = [{ type: "scatter", mode: "lines", name: "ln‖Δx‖", x: b.t, y: b.ln_distance, line: { width: 1.4, color: th.amber } }];
+    const traces = [{ type: b.ln_t && b.ln_t.length > 30000 ? "scattergl" : "scatter", mode: "lines", name: "ln‖Δx‖", x: b.ln_t || b.t, y: b.ln_distance, line: { width: 1.4, color: th.amber } }];
     if (b.lambda_estimate !== null && b.lambda_estimate !== undefined && b.t.length) {
       const ln0 = Math.log(b.delta0);
       const tEnd = b.t[b.t.length - 1];
@@ -1194,14 +1695,14 @@ class Lab {
     const pb = d.points[single ? a : b] || [];
     const pa = single ? pb.map((_, k) => k) : (d.points[a] || []);
     Plotly.react(`${this.p}-plot-pc`, [{
-      type: "scattergl", mode: "markers", x: pa, y: pb,
+      type: pa.length > 20000 ? "scattergl" : "scatter", mode: "markers", x: pa, y: pb,
       marker: { size: 3.5, color: d.t, colorscale: "Viridis", showscale: true, colorbar: { title: { text: "t" }, thickness: 12, tickfont: { size: FS.tick, color: th.tick } } },
       hovertemplate: `${a}=%{x:.5f}<br>${b}=%{y:.5f}<extra></extra>`,
     }], baseLayout({ title: ttl(`${t("poincareTitle")} ${d.plane_var} = ${fmt(d.plane_value)}`), xaxis: ax(single ? "k" : a), yaxis: ax(single ? a : b), showlegend: false }), PLOT_CONFIG);
     const s = d.points[r] || [];
     const lo = Math.min(...s.filter((x) => x !== null)), hi = Math.max(...s.filter((x) => x !== null));
     Plotly.react(`${this.p}-plot-pc-rm`, [
-      { type: "scattergl", mode: "markers", x: s.slice(0, -1), y: s.slice(1), marker: { size: 4, color: th.c[r] || th.accent },
+      { type: s.length > 20000 ? "scattergl" : "scatter", mode: "markers", x: s.slice(0, -1), y: s.slice(1), marker: { size: 4, color: th.c[r] || th.accent },
         hovertemplate: `${r}ₖ=%{x:.5f}<br>${r}ₖ₊₁=%{y:.5f}<extra></extra>` },
       { type: "scatter", mode: "lines", x: [lo, hi], y: [lo, hi], line: { color: th.faint, dash: "dash", width: 1.5 }, hoverinfo: "skip" },
     ], baseLayout({ title: ttl(`${t("firstReturn")} ${r}<sub>k</sub> → ${r}<sub>k+1</sub>`), xaxis: ax(`${r}<sub>k</sub>`), yaxis: ax(`${r}<sub>k+1</sub>`), showlegend: false }), PLOT_CONFIG);
@@ -1260,7 +1761,7 @@ class Lab {
   }
 
   plotSpectrum() {
-    const s = this.result.spectrum;
+    const s = this.spw && this.spw.spectrum ? this.spw.spectrum : this.result.spectrum;
     const th = TH();
     const host = `${this.p}-plot-sp`;
     if (!s || !s.available) { Plotly.purge(host); this.$("sp-chips").innerHTML = `<span class="chip">${t("specNA")}</span>`; return; }
@@ -1288,7 +1789,7 @@ class Lab {
   }
 
   renderFractal() {
-    const fr = this.result.fractal;
+    const fr = this.fdw && this.fdw.fractal ? { ...this.fdw.fractal, kaplan_yorke: (this.result.fractal || {}).kaplan_yorke } : this.result.fractal;
     const th = TH();
     const c = fr.correlation, b = fr.box;
     const ky = fr.kaplan_yorke;
@@ -1354,9 +1855,55 @@ class Lab {
     ], baseLayout({ title: ttl(t("cmpDims")), barmode: "group", yaxis: ax(t("dimension")), xaxis: { tickangle: -25 }, legend: { orientation: "h", y: 1.1, x: 0 }, margin: { b: 110, t: 60 } }), PLOT_CONFIG);
   }
 
+  /* Dışarıdan (ör. veriden tanımlama) gelen özel sistemi yükleyip analiz eder. */
+  applyCustom(spec) {
+    const dim = spec.equations.length;
+    this.$("preset").value = "custom";
+    this.$("params").value = spec.params || "";
+    this.setDim(dim);
+    varNames(dim).forEach((v, i) => {
+      this.$(`eq-${v}`).value = spec.equations[i];
+      this.$(`ic-${v}`).value = spec.initial[i] ?? 0;
+    });
+    if (this.ode) {
+      if (spec.t_max) this.$("t-max").value = spec.t_max;
+      if (spec.dt) { this.$("dt").value = spec.dt; this.$("lyap-dt").value = spec.dt; }
+    }
+    this.fillVarSelectors(varNames(dim).slice(0, 3));
+    const b = spec.bif;
+    this.fillBifSelectors(b);
+    if (b) {
+      this.$("bif-min").value = b.min;
+      this.$("bif-max").value = b.max;
+      if (b.steps) this.$("bif-steps").value = b.steps;
+      if (this.ode) {
+        if (b.t_transient !== undefined) this.$("bif-tr").value = b.t_transient;
+        if (b.t_total !== undefined) this.$("bif-tt").value = b.t_total;
+        if (b.dt !== undefined) this.$("bif-dt").value = b.dt;
+      } else {
+        if (b.transient !== undefined) this.$("bif-tr").value = b.transient;
+        if (b.keep !== undefined) this.$("bif-keep").value = b.keep;
+      }
+    }
+    const pc = spec.poincare;
+    if (this.ode && pc) {
+      this.$("pc-var").value = pc.var;
+      this.$("pc-val").value = pc.value;
+      this.$("pc-dir").value = String(pc.dir);
+      this.$("pc-tr").value = pc.t_transient;
+      this.$("pc-tmax").value = pc.t_max;
+      this.fillPcAxes();
+    }
+    this.runAnalysis();
+  }
+
   /* ------------------------------------------------------------ başlatma */
-  async init() {
-    if (this.initialized) return;
+  init() {
+    if (!this._initP) this._initP = this._init();
+    return this._initP;
+  }
+
+  async _init() {
     this.initialized = true;
     try {
       this.presets = await api(`${this.base}/presets`);
@@ -1388,6 +1935,18 @@ class Lab {
     ["sp-var", "sp-logf"].forEach((id) => this.$(id).addEventListener("change", () => { if (this.result) this.plotSpectrum(); }));
     this.$("form").addEventListener("submit", (e) => this.runAnalysis(e));
     this.$("bif-form").addEventListener("submit", (e) => this.runBifurcation(e));
+    Object.keys(SEGS).forEach((key) => {
+      this.$(`${key}-form`).addEventListener("submit", (e) => this.runSeg(e, key));
+      this.$(`${key}-prev`).addEventListener("click", () => this.shiftSeg(key, -1));
+      this.$(`${key}-next`).addEventListener("click", () => this.shiftSeg(key, 1));
+      this.$(`${key}-full`).addEventListener("click", () => this.mainSeg(key));
+    });
+    this.$("lx-form").addEventListener("submit", (e) => this.runLyapExtend(e));
+    $(`view-${this.kind}`).querySelectorAll(".lx-mul").forEach((b) => b.addEventListener("click", () => {
+      const L = this.result && this.result.lyapunov;
+      if (L && L.t_total) this.$("lx-T").value = this.ode ? Number((L.t_total * Number(b.dataset.m)).toPrecision(8)) : L.t_total * Number(b.dataset.m);
+    }));
+    if (this.ode) this.$("pc-cont").addEventListener("click", () => this.runPoincareContinue());
     this.$("bs-form").addEventListener("submit", (e) => this.runBasin(e));
     this.$("cmp-btn").addEventListener("click", () => this.runCompare());
     this.$("cmp-all").addEventListener("click", () => this.$("cmp-list").querySelectorAll("input").forEach((c) => { c.checked = true; }));
@@ -1405,6 +1964,8 @@ class Lab {
 
 /* ================================================================ uygulama */
 const LABS = {};
+let DATALAB = null;
+const MODES = ["ode", "map", "data"];
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
@@ -1425,20 +1986,44 @@ function applyLang(lang) {
   });
 }
 
+/* Tarayıcılar aynı anda ~16 WebGL bağlamına izin verir; fazlası en eski grafikleri boş bırakır
+   (beyaz alan / ☹ simgesi). Gizlenen görünümdeki WebGL grafikleri serbest bırakılır, görünüm
+   tekrar açılınca yeniden çizilir. */
+function purgeGL(view) {
+  let n = 0;
+  view.querySelectorAll(".js-plotly-plot").forEach((el) => {
+    const fl = el._fullLayout;
+    const gl = (fl && fl._has && (fl._has("gl3d") || fl._has("gl2d") || fl._has("gl"))) || el.querySelector("canvas.gl-canvas, .gl-container canvas");
+    if (gl) { Plotly.purge(el); n += 1; }
+  });
+  return n;
+}
+function modeLab(k) { return k === "data" ? DATALAB : LABS[k]; }
+
 function showMode(mode) {
-  ["ode", "map"].forEach((k) => {
-    $(`view-${k}`).classList.toggle("d-none", k !== mode);
+  MODES.forEach((k) => {
+    const view = $(`view-${k}`);
+    if (k !== mode && !view.classList.contains("d-none")) {
+      const lab = modeLab(k);
+      if (lab && lab.initialized && purgeGL(view)) lab._glPurged = true;
+    }
+    view.classList.toggle("d-none", k !== mode);
     $(`mode-${k}`).classList.toggle("active", k === mode);
   });
   try { localStorage.setItem("chaoslab-mode", mode); } catch (e) { /* yok say */ }
-  LABS[mode].init().then(() => setTimeout(resizeVisiblePlots, 50));
+  const cur = modeLab(mode);
+  cur.init().then(() => {
+    if (cur._glPurged) { cur._glPurged = false; cur.rerender(); }
+    setTimeout(resizeVisiblePlots, 50);
+  });
   setTimeout(resizeVisiblePlots, 50);
 }
 
 function boot() {
-  $("views").innerHTML = buildView("ode") + buildView("map");
+  $("views").innerHTML = buildView("ode") + buildView("map") + buildDataView();
   LABS.ode = new Lab("ode");
   LABS.map = new Lab("map");
+  DATALAB = new DataLab();
   let theme = "dark", lang = "tr", mode = "ode";
   try {
     theme = localStorage.getItem("chaoslab-theme") || theme;
@@ -1451,15 +2036,18 @@ function boot() {
   $("theme-btn").addEventListener("click", () => {
     applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
     Object.values(LABS).forEach((l) => { if (l.initialized) l.rerender(); });
+    if (DATALAB.initialized) DATALAB.rerender();
   });
   $("lang-btn").addEventListener("click", () => {
     applyLang(I18N.lang === "tr" ? "en" : "tr");
     Object.values(LABS).forEach((l) => { if (l.initialized) l.rerender(); });
+    if (DATALAB.initialized) DATALAB.rerender();
   });
   $("mode-ode").addEventListener("click", () => showMode("ode"));
   $("mode-map").addEventListener("click", () => showMode("map"));
+  $("mode-data").addEventListener("click", () => showMode("data"));
   window.addEventListener("resize", resizeVisiblePlots);
-  showMode(mode === "map" ? "map" : "ode");
+  showMode(MODES.includes(mode) ? mode : "ode");
 }
 
 document.addEventListener("DOMContentLoaded", boot);

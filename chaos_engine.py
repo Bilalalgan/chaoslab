@@ -61,9 +61,13 @@ FUNCTIONS: dict[str, Any] = {
     "abs": sp.Abs, "Abs": sp.Abs, "sign": sp.sign, "pi": sp.pi,
 }
 SOLVE_TIMEOUT = 3.0
-MAX_SIM_POINTS = 200_000
+MAX_SIM_POINTS = 20_000_000  # yalnızca bellek koruması
 MAX_PLOT_POINTS = 15_000
-MAX_BIF_WORK = 200_000_000  # (toplam adım) × (parametre sayısı) üst sınırı
+MAX_BIF_WORK = 200_000_000  # (eski sınır, artık kullanılmıyor)
+BIF_BLOCK = 500  # çatallaşmada bir blokta çözülen parametre sayısı
+
+
+import progress
 
 
 class ChaosError(ValueError):
@@ -574,27 +578,44 @@ class ChaosSystem:
 
     # ------------------------------------------------------------- MODÜL 4
     def lyapunov_spectrum(
-        self, ic: list[float], t_total: float, dt: float, transient: float = 0.0, renorm_time: float = 0.1
+        self, ic: list[float], t_total: float, dt: float, transient: float = 0.0, renorm_time: float = 0.1,
+        resume: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Varyasyonel denklemler Φ' = J(x)Φ, sabit adımlı RK4 + periyodik QR yeniden ortonormalizasyon."""
+        """Varyasyonel denklemler Φ' = J(x)Φ, sabit adımlı RK4 + periyodik QR yeniden ortonormalizasyon.
+
+        resume: önceki çalıştırmanın {t, t_start, y, sums} durumu → hesap kaldığı yerden T'ye uzatılır."""
         n = self.dim
         if dt <= 0 or t_total <= 0:
             raise ChaosError("Lyapunov için T ve Δt pozitif olmalı.")
-        steps = int(round(t_total / dt))
-        if steps > 400_000:
-            raise ChaosError("Lyapunov adım sayısı çok büyük (> 400000). Δt'yi büyütün veya T'yi küçültün.")
-        x = np.asarray(ic, dtype=float)
-        t = 0.0
-        if transient > 0:
-            tr = self.integrate(list(x), transient, min(dt * 10, transient / 10))
-            if tr["diverged"]:
-                return self._lyap_diverged()
-            x = tr["y"][-1]
-            t = transient
-        y = np.concatenate([x, np.eye(n).ravel()])
         renorm = max(1, int(round(renorm_time / dt)))
-        sums = np.zeros(n)
-        t_start = t
+        if resume is not None:
+            try:
+                y = np.asarray(resume["y"], dtype=float)
+                sums = np.asarray(resume["sums"], dtype=float)
+                t = float(resume["t"])
+                t_start = float(resume["t_start"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ChaosError("Lyapunov devam durumu geçersiz.") from exc
+            if y.shape != (n + n * n,) or sums.shape != (n,) or not np.all(np.isfinite(y)):
+                raise ChaosError("Lyapunov devam durumu bu sisteme uymuyor.")
+            done = t - t_start
+            if t_total <= done + dt:
+                raise ChaosError(f"Yeni T ({t_total:g}) mevcut süreden ({done:g}) büyük olmalı.")
+            steps = int(round((t_total - done) / dt))
+            renorm = max(1, int(round(float(resume.get("renorm_time", renorm_time)) / dt)))
+        else:
+            steps = int(round(t_total / dt))
+            x = np.asarray(ic, dtype=float)
+            t = 0.0
+            if transient > 0:
+                tr = self.integrate(list(x), transient, min(dt * 10, transient / 10))
+                if tr["diverged"]:
+                    return self._lyap_diverged()
+                x = tr["y"][-1]
+                t = transient
+            y = np.concatenate([x, np.eye(n).ravel()])
+            sums = np.zeros(n)
+            t_start = t
         hist_t: list[float] = []
         hist_l: list[np.ndarray] = []
         h = dt
@@ -608,6 +629,8 @@ class ChaosSystem:
                 k4 = f(t + h, y + h * k3)
                 y = y + (h / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
                 t += h
+                if i % 4000 == 0:
+                    progress.report(i / steps)
                 if i % renorm == 0 or i == steps:
                     if not np.all(np.isfinite(y)) or np.max(np.abs(y[:n])) > 1e8:
                         diverged = True
@@ -634,6 +657,9 @@ class ChaosSystem:
 
         idx = downsample_idx(len(hist_t), 1500)
         return {
+            "resume": {"t": float(t), "t_start": float(t_start), "y": [float(v) for v in y], "sums": [float(v) for v in sums],
+                       "renorm_time": renorm * dt, "dt": dt},
+            "from_t": float(resume["t"]) if resume is not None else None,
             "exponents": [fnum(v, 6) for v in lam_sorted],
             "sum": fnum(float(np.sum(lyap)), 6),
             "kaplan_yorke": fnum(dky, 6),
@@ -677,8 +703,8 @@ class ChaosSystem:
             raise ChaosError(f"'{param}' parametresi sistemde tanımlı değil.")
         if var not in self.var_names:
             raise ChaosError(f"'{var}' durum değişkeni sistemde yok.")
-        if not (2 <= steps <= 2000):
-            raise ChaosError("Adım sayısı 2 ile 2000 arasında olmalı.")
+        if steps < 2:
+            raise ChaosError("Adım sayısı en az 2 olmalı.")
         if t_total <= t_transient:
             raise ChaosError("Toplam süre geçici rejim süresinden büyük olmalı.")
         if p_max <= p_min:
@@ -688,12 +714,9 @@ class ChaosSystem:
         n_rec = n_steps - n_tr
         if n_rec < 10:
             raise ChaosError("Kayıt penceresi çok kısa: toplam t, geçici rejimden en az 10·Δt büyük olmalı.")
-        work = n_steps * steps
-        if work > MAX_BIF_WORK:
-            raise ChaosError(
-                f"Tarama çok büyük: (toplam t / Δt) × adım = {n_steps:,} × {steps} = {work:,} "
-                f"> {MAX_BIF_WORK:,}. Adım sayısını veya toplam t'yi azaltın ya da Δt'yi büyütün."
-            )
+        # Büyük taramalar parametre blokları hâlinde (BIF_BLOCK sütun) çözülür: bellek sabit kalır.
+        if steps > BIF_BLOCK:
+            return self._bifurcation_chunked(param, p_min, p_max, steps, var, ic, t_transient, t_total, dt, max_per_param)
 
         p_names = list(self.params.keys())
         p_syms = [self.param_syms[k] for k in p_names]
@@ -766,6 +789,8 @@ class ChaosSystem:
                 X = X + (h / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
                 t += h
                 if i % 50 == 0:
+                    if i % 500 == 0:
+                        progress.report(i / n_steps)
                     bad = ~np.all(np.isfinite(X), axis=0) | (np.max(np.abs(X), axis=0) > 1e8)
                     if np.any(bad):
                         X[:, bad] = np.nan
@@ -810,6 +835,33 @@ class ChaosSystem:
         }
 
 
+    def _bifurcation_chunked(self, param, p_min, p_max, steps, var, ic, t_transient, t_total, dt, max_per_param):
+        """Parametre ekseni BIF_BLOCK'luk bloklara bölünür; her blok ayrı vektörize RK4 ile çözülüp birleştirilir."""
+        pv = np.linspace(p_min, p_max, steps)
+        out: dict[str, Any] = {"param": param, "var": var, "p": [], "maxima": [], "p_values": [], "n_maxima": [],
+                               "diverged": [], "n_points": 0, "max_per_param": max_per_param}
+        for s0 in range(0, steps, BIF_BLOCK):
+            blk = pv[s0:s0 + BIF_BLOCK]
+            if blk.size == 1:  # tek elemanlı blok: linspace(a, a) yerine ayrı çöz
+                lo, hi, n = blk[0], blk[0] + 1e-12, 2
+            else:
+                lo, hi, n = float(blk[0]), float(blk[-1]), int(blk.size)
+            with progress.span(s0 / steps, min(1.0, (s0 + blk.size) / steps)):
+                r = self.bifurcation(param, lo, hi, n, var, ic, t_transient, t_total, dt, max_per_param)
+            if blk.size == 1:
+                keep = [i for i, p in enumerate(r["p"]) if p == r["p_values"][0]]
+                r["p"] = [r["p"][i] for i in keep]
+                r["maxima"] = [r["maxima"][i] for i in keep]
+                r["p_values"] = r["p_values"][:1]
+                r["n_maxima"] = r["n_maxima"][:1]
+                r["diverged"] = [d for d in r["diverged"] if d == r["p_values"][0]]
+                r["n_points"] = len(keep)
+            for k in ("p", "maxima", "p_values", "n_maxima", "diverged"):
+                out[k].extend(r[k])
+            out["n_points"] += r["n_points"]
+        out["blocks"] = int(np.ceil(steps / BIF_BLOCK))
+        return out
+
     # ------------------------------------------------------------- MODÜL 6: Poincaré kesiti
     def poincare(
         self,
@@ -820,20 +872,28 @@ class ChaosSystem:
         t_transient: float,
         t_max: float,
         max_points: int = 20000,
+        from_t: float | None = None,
+        from_state: list[float] | None = None,
     ) -> dict[str, Any]:
-        """Σ = {x_k = c} hiper-düzlemi; solve_ivp olay (event) kök bulma ile kesişimler."""
+        """Σ = {x_k = c} hiper-düzlemi; solve_ivp olay (event) kök bulma ile kesişimler.
+
+        from_state verilirse (from_t, from_state) noktasından t_max'a kadar devam edilir (geçici rejim atlanır)."""
         if self.dim < 2:
             raise ChaosError("Poincaré kesiti için en az 2 boyutlu sistem gerekli.")
         if plane_var not in self.var_names:
             raise ChaosError(f"'{plane_var}' durum değişkeni sistemde yok.")
-        if t_max <= t_transient:
-            raise ChaosError("Toplam süre geçici rejim süresinden büyük olmalı.")
-        if t_max - t_transient > 1_000_000:
-            raise ChaosError("Kesit süresi çok uzun (≤ 1e6).")
         k = self.var_names.index(plane_var)
-        x0 = np.asarray(ic, dtype=float)
+        if from_state is not None:
+            if len(from_state) != self.dim or from_t is None:
+                raise ChaosError("Devam durumu geçersiz.")
+            t_transient = float(from_t)
+            x0 = np.asarray(from_state, dtype=float)
+        else:
+            x0 = np.asarray(ic, dtype=float)
+        if t_max <= t_transient:
+            raise ChaosError("Toplam süre geçici rejim / devam noktasından büyük olmalı.")
         with np.errstate(all="ignore"):
-            if t_transient > 0:
+            if t_transient > 0 and from_state is None:
                 tr = solve_ivp(self.rhs, (0.0, t_transient), x0, method="DOP853", rtol=1e-8, atol=1e-10)
                 if not np.all(np.isfinite(tr.y[:, -1])) or np.max(np.abs(tr.y[:, -1])) > 1e8:
                     raise ChaosError("Geçici rejimde yörünge ıraksadı.")
@@ -848,12 +908,27 @@ class ChaosSystem:
                 return 1e8 - float(np.max(np.abs(s)))
 
             bound.terminal = True  # type: ignore[attr-defined]
-            sol = solve_ivp(
-                self.rhs, (t_transient, t_max), x0, method="DOP853",
-                rtol=1e-9, atol=1e-11, events=[sec, bound], dense_output=False,
-            )
-        pts = sol.y_events[0] if sol.y_events and len(sol.y_events[0]) else np.empty((0, self.dim))
-        tev = sol.t_events[0] if sol.t_events and len(sol.t_events[0]) else np.empty(0)
+            # segmentler: bellek sabit (yalnız olay noktaları tutulur) + ilerleme bildirimi
+            P_list, T_list = [], []
+            t = t_transient
+            x = x0
+            status = 0
+            n_seg = 50
+            L = (t_max - t_transient) / n_seg
+            for si in range(n_seg):
+                t1 = t_max if si == n_seg - 1 else t_transient + (si + 1) * L
+                sol = solve_ivp(self.rhs, (t, t1), x, method="DOP853", t_eval=[t1],
+                                rtol=1e-9, atol=1e-11, events=[sec, bound])
+                if sol.t_events and len(sol.t_events[0]):
+                    T_list.append(sol.t_events[0]); P_list.append(sol.y_events[0])
+                if sol.status != 0 or not sol.y.shape[1]:
+                    status = 1 if sol.status == 1 else -1
+                    break
+                x, t = sol.y[:, -1], t1
+                progress.report((si + 1) / n_seg)
+        pts = np.concatenate(P_list) if P_list else np.empty((0, self.dim))
+        tev = np.concatenate(T_list) if T_list else np.empty(0)
+        truncated = len(pts) > max_points
         pts = pts[:max_points]
         tev = tev[:max_points]
         others = [v for v in self.var_names if v != plane_var]
@@ -867,7 +942,12 @@ class ChaosSystem:
             "t": clean(tev),
             "others": others,
             "mean_return_time": fnum(float(np.mean(ret_times))) if ret_times.size else None,
-            "diverged": bool(sol.status == 1),
+            "diverged": bool(status == 1),
+            "truncated": bool(truncated),
+            "t_transient": t_transient,
+            "t_max": t_max,
+            "from_t": float(from_t) if from_state is not None else None,
+            "final": [float(t), [float(v) for v in x]] if status == 0 and not truncated and np.all(np.isfinite(x)) else None,
         }
 
     # ------------------------------------------------------------- MODÜL 7: Çekim havzası
@@ -891,8 +971,8 @@ class ChaosSystem:
                 raise ChaosError(f"'{v}' durum değişkeni sistemde yok.")
         if self.dim >= 2 and var_a == var_b:
             raise ChaosError("Havza için iki farklı değişken seçin.")
-        if not (10 <= res <= 400):
-            raise ChaosError("Çözünürlük 10 ile 400 arasında olmalı.")
+        if res < 10:
+            raise ChaosError("Çözünürlük en az 10 olmalı.")
         if a_range[1] <= a_range[0] or (self.dim >= 2 and b_range[1] <= b_range[0]):
             raise ChaosError("Havza aralığı geçersiz (max > min olmalı).")
         n_steps = int(round(t_total / dt))
@@ -900,11 +980,6 @@ class ChaosSystem:
             raise ChaosError("t / Δt çok küçük.")
         rows = res if self.dim >= 2 else 1
         M = res * rows
-        if n_steps * M > MAX_BIF_WORK:
-            raise ChaosError(
-                f"Havza hesabı çok büyük: {n_steps:,} adım × {M:,} nokta > {MAX_BIF_WORK:,}. "
-                "Çözünürlüğü / süreyi azaltın veya Δt'yi büyütün."
-            )
         f = sp.lambdify((T_SYM, *self.vars), self.exprs_num, modules="numpy", cse=True)
         av = np.linspace(a_range[0], a_range[1], res)
         bv = np.linspace(b_range[0], b_range[1], rows) if self.dim >= 2 else np.array([0.0])
@@ -929,6 +1004,8 @@ class ChaosSystem:
                 X = X + (h / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
                 t += h
                 if i % 25 == 0:
+                    if i % 200 == 0:
+                        progress.report(i / n_steps)
                     bad = ~np.all(np.isfinite(X), axis=0) | (np.max(np.abs(X), axis=0) > 1e6)
                     if np.any(bad):
                         X[:, bad] = np.nan
@@ -1184,7 +1261,9 @@ def full_analysis(
     if dt <= 0 or t_max <= 0:
         raise ChaosError("t_max ve Δt pozitif olmalı.")
 
+    progress.report(0.01, "integrate")
     base = system.integrate(ic, t_max, dt, method=method)
+    progress.report(0.25, "symbolic")
     traj = base["y"]
     finite = traj[np.all(np.isfinite(traj), axis=1)]
     sym = system.symbolic_analysis(finite[len(finite) // 5:] if len(finite) > 50 else finite)
@@ -1196,13 +1275,17 @@ def full_analysis(
         "diverged": base["diverged"],
         "warning": base["warning"],
         "n_points": int(len(base["t"])),
+        "final": [float(base["t"][-1]), [float(v) for v in traj[-1]]] if len(base["t"]) and np.all(np.isfinite(traj[-1])) else None,
+        "dt": dt,
+        "method": method,
     }
+    progress.report(0.32, "butterfly")
     bfly = system.butterfly(ic, t_max, dt, delta0, base)
-    lyap = (
-        system.lyapunov_spectrum(ic, lyap_t, lyap_dt, lyap_transient)
-        if compute_lyapunov
-        else None
-    )
+    lyap = None
+    if compute_lyapunov:
+        with progress.span(0.5, 0.88, "lyapunov"):
+            lyap = system.lyapunov_spectrum(ic, lyap_t, lyap_dt, lyap_transient)
+    progress.report(0.9, "spectrum")
     if lyap is not None and base["diverged"] and not lyap["diverged"]:
         lyap["classification"] = diagnose([0.0] * system.dim, 0.01, diverged=True)
 
@@ -1237,6 +1320,371 @@ def full_analysis(
     }
 
 
+
+# ---------------------------------------------------------------------------
+# Zaman aralığı inceleme: [t_start, t_end] penceresi (gerekirse son durumdan devam)
+# ---------------------------------------------------------------------------
+WIN_SEG_PTS = 200_000  # bir segmentte değerlendirilen en fazla nokta (bellek sabit)
+WIN_MAX_CHECKPOINTS = 400
+SPEC_LIMIT = 2_000_000  # spektrum için en fazla örnek (aşılırsa adım atlanır, Nyquist düşer)
+FRACTAL_LIMIT = 60_000
+WINDOW_OUTPUTS = {"ts", "phase", "spectrum", "fractal"}
+
+
+def minmax_decimate(t: np.ndarray, y: np.ndarray, bucket: int) -> tuple[np.ndarray, np.ndarray]:
+    """Her `bucket` noktalık kovadan min ve max (zaman sırasıyla) — tepe/çukurlar kaybolmaz."""
+    n = y.size
+    if bucket <= 1 or n <= 2:
+        return t, y
+    nb = n // bucket
+    out_t: list[np.ndarray] = []
+    out_y: list[np.ndarray] = []
+    if nb:
+        Y = y[: nb * bucket].reshape(nb, bucket)
+        Yf = np.where(np.isfinite(Y), Y, np.nan)
+        allnan = np.all(np.isnan(Yf), axis=1)
+        Yf[allnan] = 0.0
+        imin = np.nanargmin(Yf, axis=1)
+        imax = np.nanargmax(Yf, axis=1)
+        lo = np.minimum(imin, imax)
+        hi = np.maximum(imin, imax)
+        base = np.arange(nb) * bucket
+        idx = np.empty(2 * nb, dtype=np.int64)
+        idx[0::2] = base + lo
+        idx[1::2] = base + hi
+        out_t.append(t[idx])
+        out_y.append(y[idx])
+    rest = n - nb * bucket
+    if rest:
+        tt, yy = t[nb * bucket:], y[nb * bucket:]
+        if rest > 2:
+            fin = np.isfinite(yy)
+            if fin.any():
+                a, b = int(np.nanargmin(np.where(fin, yy, np.nan))), int(np.nanargmax(np.where(fin, yy, np.nan)))
+                k = sorted({a, b})
+                tt, yy = tt[k], yy[k]
+        out_t.append(tt)
+        out_y.append(yy)
+    return np.concatenate(out_t), np.concatenate(out_y)
+
+
+def _thin_checkpoints(cps: list, limit: int = WIN_MAX_CHECKPOINTS) -> list:
+    if len(cps) <= limit:
+        return cps
+    idx = np.unique(np.linspace(0, len(cps) - 1, limit).round().astype(int))
+    return [cps[i] for i in idx]
+
+
+def _stride_sel(k0: int, n: int, step: int) -> slice:
+    """Küresel indeksi step'in katı olan örnekler (segment başı k0)."""
+    return slice((-k0) % step, n, step)
+
+
+class WindowAccumulator:
+    """Pencere örneklerini segment segment toplar: zaman serisi (min–max / adım), faz (adım),
+    spektrum (eşit aralıklı), fraktal (nokta bulutu). Bellek pencere uzunluğundan bağımsız."""
+
+    def __init__(self, dim: int, n_total: int, max_points: int, outputs: set[str], ts_mode: str = "minmax") -> None:
+        self.dim, self.n_total, self.outputs, self.ts_mode = dim, n_total, outputs, ts_mode
+        self.decimate = n_total > max_points
+        if ts_mode == "minmax":
+            self.bucket = int(math.ceil(n_total / (max_points // 2))) if self.decimate else 1
+        else:
+            self.bucket = int(math.ceil(n_total / max_points)) if self.decimate else 1
+        self.ph_step = max(1, int(math.ceil(n_total / max_points)))
+        self.sp_step = max(1, int(math.ceil(n_total / SPEC_LIMIT)))
+        self.fr_step = max(1, int(math.ceil(n_total / FRACTAL_LIMIT)))
+        self.ts_t: list[list[np.ndarray]] = [[] for _ in range(dim)]
+        self.ts_y: list[list[np.ndarray]] = [[] for _ in range(dim)]
+        self.ph_t: list[np.ndarray] = []
+        self.ph_y: list[np.ndarray] = []
+        self.sp: list[np.ndarray] = []
+        self.fr: list[np.ndarray] = []
+
+    def seg_pts(self) -> int:
+        b = self.bucket
+        return max(b, (WIN_SEG_PTS // b) * b)
+
+    def add(self, tt: np.ndarray, Y: np.ndarray, k0: int) -> None:
+        """tt: (n,), Y: (n, dim), k0: pencere içi küresel indeks (ilk örnek)."""
+        n = tt.size
+        if "ts" in self.outputs:
+            for i in range(self.dim):
+                if not self.decimate:
+                    a_t, a_y = tt, Y[:, i]
+                elif self.ts_mode == "minmax":
+                    a_t, a_y = minmax_decimate(tt, Y[:, i], self.bucket)
+                else:
+                    sl = _stride_sel(k0, n, self.bucket)
+                    a_t, a_y = tt[sl], Y[sl, i]
+                self.ts_t[i].append(a_t)
+                self.ts_y[i].append(a_y)
+        if "phase" in self.outputs:
+            sl = _stride_sel(k0, n, self.ph_step)
+            self.ph_t.append(tt[sl])
+            self.ph_y.append(Y[sl])
+        if "spectrum" in self.outputs:
+            self.sp.append(Y[_stride_sel(k0, n, self.sp_step)])
+        if "fractal" in self.outputs:
+            self.fr.append(Y[_stride_sel(k0, n, self.fr_step)])
+
+    def finish(self, var_names: list[str], dt: float) -> dict[str, Any]:
+        from analysis_tools import fractal_analysis, power_spectrum
+
+        cat = lambda parts, shape=(0,): np.concatenate(parts) if parts else np.empty(shape)  # noqa: E731
+        out: dict[str, Any] = {"decimated": bool(self.decimate), "bucket": self.bucket}
+        if "ts" in self.outputs:
+            out["series"] = [{"t": clean(cat(self.ts_t[i])), "y": clean(cat(self.ts_y[i]))} for i in range(self.dim)]
+        if "phase" in self.outputs:
+            P = cat(self.ph_y, (0, self.dim))
+            out["phase"] = {"t": clean(cat(self.ph_t)), "states": [clean(P[:, i]) for i in range(self.dim)],
+                            "step": self.ph_step}
+        if "spectrum" in self.outputs:
+            S = cat(self.sp, (0, self.dim))
+            spec = power_spectrum(S, dt * self.sp_step, var_names, discard_frac=0.0)
+            spec["step"] = self.sp_step
+            out["spectrum"] = spec
+        if "fractal" in self.outputs:
+            Fp = cat(self.fr, (0, self.dim))
+            Fp = Fp[np.all(np.isfinite(Fp), axis=1)]
+            fr = fractal_analysis(Fp) if len(Fp) > 50 else {
+                "correlation": {"available": False, "reason": "too_short"}, "box": {"available": False, "reason": "too_short"}}
+            if len(Fp):
+                ai = downsample_idx(len(Fp), 6000)
+                fr["points"] = [clean(Fp[ai, i]) for i in range(self.dim)]
+            fr["n_points"] = int(len(Fp))
+            out["fractal"] = fr
+        return out
+
+
+def _parse_outputs(outputs: list[str] | None) -> set[str]:
+    o = set(outputs or ["ts"]) & WINDOW_OUTPUTS
+    return o or {"ts"}
+
+
+class _OdeStepper:
+    """Segment segment solve_ivp; |x| > 1e8 ıraksama olayı."""
+
+    def __init__(self, system: "ChaosSystem", method: str) -> None:
+        def bound_event(_t: float, s: np.ndarray) -> float:
+            return 1e8 - float(np.max(np.abs(s)))
+
+        bound_event.terminal = True  # type: ignore[attr-defined]
+        self.system = system
+        self.opts = dict(method=method, rtol=1e-9, atol=1e-11, events=bound_event)
+
+    def advance(self, x: np.ndarray, t: float, t_target: float, seg_len: float, on_step=None) -> tuple[np.ndarray, float, str | None]:
+        """x'i t → t_target taşır (yalnızca segment sonu). Hata varsa mesaj döner."""
+        with np.errstate(all="ignore"):
+            while t < t_target - 1e-12 * max(1.0, abs(t_target)):
+                t1 = min(t_target, t + seg_len)
+                sol = solve_ivp(self.system.rhs, (t, t1), x, t_eval=[t1], **self.opts)
+                if sol.status != 0 or not sol.y.shape[1]:
+                    return x, t, self._err(sol, t)
+                x, t = sol.y[:, -1], t1
+                if on_step:
+                    on_step(t, x)
+        return x, t, None
+
+    def grid(self, x: np.ndarray, t0: float, te: np.ndarray) -> tuple[np.ndarray, np.ndarray, str | None]:
+        """te ızgarasında değerlendir (te[0] ≥ t0). Dönüş: tt, Y (n, d), hata."""
+        if te[-1] <= t0:
+            return te[:1], x[None, :], None
+        with np.errstate(all="ignore"):
+            sol = solve_ivp(self.system.rhs, (t0, te[-1]), x, t_eval=te, **self.opts)
+        return sol.t, sol.y.T, (None if sol.status == 0 and sol.t.size else self._err(sol, t0))
+
+    @staticmethod
+    def _err(sol: Any, t: float) -> str:
+        if sol.status == 1:
+            return f"Yörünge t ≈ {sol.t[-1] if sol.t.size else t:.6g} anında ıraksadı (|x| > 1e8)."
+        return f"Entegrasyon başarısız: {sol.message}"
+
+
+def _window_validate(t: float, t_start: float, t_end: float, dt: float) -> int:
+    if not (dt > 0 and math.isfinite(t_start) and math.isfinite(t_end)):
+        raise ChaosError("Aralık ve Δt sonlu ve pozitif olmalı.")
+    if t_end <= t_start:
+        raise ChaosError("t_bitiş, t_başlangıç'tan büyük olmalı.")
+    if t_start < t - 1e-9 * max(1.0, abs(t)):
+        raise ChaosError("t_başlangıç, devam noktasından küçük olamaz.")
+    n_total = int(round((t_end - t_start) / dt)) + 1
+    if n_total < 3:
+        raise ChaosError("Aralık çok kısa: en az 3 zaman adımı gerekli.")
+    return n_total
+
+
+def timeseries_window(
+    equations: list[str],
+    params: str,
+    initial: list[float],
+    t_start: float,
+    t_end: float,
+    dt: float,
+    method: str = "DOP853",
+    from_t: float | None = None,
+    from_state: list[float] | None = None,
+    max_points: int = 12000,
+    outputs: list[str] | None = None,
+) -> dict[str, Any]:
+    """[t_start, t_end] penceresi: zaman serisi / faz / spektrum / fraktal (outputs).
+
+    from_state verilirse entegrasyon (from_t, from_state) noktasından devam eder; yoksa t=0'dan. t_start'a kadar
+    yalnızca son durum taşınır, pencere segmentlerle çözülür (bellek sabit)."""
+    system = ChaosSystem(equations, params)
+    if from_state is not None:
+        if len(from_state) != system.dim or from_t is None:
+            raise ChaosError("Devam durumu geçersiz.")
+        x, t = np.asarray(from_state, dtype=float), float(from_t)
+    else:
+        if len(initial) < system.dim:
+            raise ChaosError(f"{system.dim} adet başlangıç koşulu gerekli.")
+        x, t = np.asarray(initial[: system.dim], dtype=float), 0.0
+    n_total = _window_validate(t, t_start, t_end, dt)
+    outs = _parse_outputs(outputs)
+    max_points = int(max(1000, min(200_000, max_points)))
+    t_from = t
+    span_all = max(t_end - t_from, 1e-300)
+    rep = lambda tc: progress.report((tc - t_from) / span_all)  # noqa: E731
+    st = _OdeStepper(system, method)
+    cps: list = []
+    x, t, warn = st.advance(x, t, t_start, WIN_SEG_PTS * dt, lambda tc, xc: (cps.append([tc, xc.tolist()]), rep(tc)))
+    acc = WindowAccumulator(system.dim, n_total, max_points, outs, "minmax")
+    seg = acc.seg_pts()
+    cp_step = max(1, n_total // 200)
+    k_done = 0
+    t_prev = t_start
+    while warn is None and k_done < n_total:
+        k1 = min(n_total, k_done + seg)
+        te = t_start + np.arange(k_done, k1) * dt
+        if k1 == n_total:
+            te[-1] = min(te[-1], t_end)
+        tt, Y, warn = st.grid(x, te[0] if k_done == 0 else t_prev, te)
+        if tt.size:
+            acc.add(tt, Y, k_done)
+            for j in range((-k_done) % cp_step, tt.size, cp_step):
+                if np.all(np.isfinite(Y[j])):
+                    cps.append([float(tt[j]), Y[j].tolist()])
+            x, t_prev = Y[-1].copy(), float(tt[-1])
+        k_done += tt.size
+        rep(t_prev)
+    out = acc.finish(system.var_names, dt)
+    fin = warn is None and np.all(np.isfinite(x))
+    out.update({
+        "kind": "ode", "variables": system.var_names, "t_start": t_start, "t_end": t_end, "dt": dt, "method": method,
+        "outputs": sorted(outs), "n_points": int(k_done), "checkpoints": _thin_checkpoints(cps),
+        "final": [float(t_prev if k_done else t), [float(v) for v in x]] if fin else None,
+        "diverged": warn is not None and "ıraksadı" in (warn or ""), "warning": warn, "from_t": t_from,
+    })
+    return out
+
+
+def butterfly_window(
+    equations: list[str], params: str, initial: list[float], delta0: float, t_start: float, t_end: float, dt: float,
+    method: str = "DOP853", from_t: float | None = None, from_state: list[float] | None = None,
+    from_state2: list[float] | None = None, max_points: int = 8000,
+) -> dict[str, Any]:
+    """Kelebek etkisi penceresi: x₀ ve x₀+δ₀ yörüngeleri [t_start, t_end] aralığında (çift durumdan devam)."""
+    system = ChaosSystem(equations, params)
+    if from_state is not None and from_state2 is not None:
+        if len(from_state) != system.dim or len(from_state2) != system.dim or from_t is None:
+            raise ChaosError("Devam durumu geçersiz.")
+        x1, x2, t = np.asarray(from_state, float), np.asarray(from_state2, float), float(from_t)
+    else:
+        if len(initial) < system.dim:
+            raise ChaosError(f"{system.dim} adet başlangıç koşulu gerekli.")
+        x1 = np.asarray(initial[: system.dim], float)
+        x2 = x1.copy()
+        x2[0] += delta0
+        t = 0.0
+    n_total = _window_validate(t, t_start, t_end, dt)
+    max_points = int(max(1000, min(100_000, max_points)))
+    t_from = t
+    span_all = max(t_end - t_from, 1e-300)
+    st = _OdeStepper(system, method)
+    cps: list = []
+    seg_len = WIN_SEG_PTS * dt
+    warn = None
+    with np.errstate(all="ignore"):
+        while warn is None and t < t_start - 1e-12 * max(1.0, abs(t_start)):
+            t1 = min(t_start, t + seg_len)
+            x1, _, warn = st.advance(x1, t, t1, seg_len)
+            if warn is None:
+                x2, _, warn = st.advance(x2, t, t1, seg_len)
+            t = t1
+            if warn is None:
+                cps.append([t, x1.tolist(), x2.tolist()])
+            progress.report((t - t_from) / span_all)
+    step = max(1, int(math.ceil(n_total / max_points)))
+    ln_bucket = int(math.ceil(n_total / (max_points // 2))) if n_total > max_points else 1
+    seg = max(step, (WIN_SEG_PTS // step) * step)
+    cp_step = max(1, n_total // 200)
+    T, B, P, LT, LN = [], [], [], [], []
+    k_done, t_prev = 0, t_start
+    horizon = None
+    while warn is None and k_done < n_total:
+        k1 = min(n_total, k_done + seg)
+        te = t_start + np.arange(k_done, k1) * dt
+        if k1 == n_total:
+            te[-1] = min(te[-1], t_end)
+        t0 = te[0] if k_done == 0 else t_prev
+        tt, Y1, warn = st.grid(x1, t0, te)
+        if warn is None:
+            tt2, Y2, warn = st.grid(x2, t0, te)
+            m = min(tt.size, tt2.size)
+            tt, Y1, Y2 = tt[:m], Y1[:m], Y2[:m]
+        else:
+            Y2 = Y1[:0]
+            tt = tt[:0]
+        if tt.size:
+            dist = np.linalg.norm(Y1 - Y2, axis=1)
+            with np.errstate(divide="ignore"):
+                ln_d = np.log(np.where(dist > 0, dist, np.nan))
+            if horizon is None:
+                hz = np.where(dist > 1.0)[0]
+                if hz.size:
+                    horizon = float(tt[hz[0]])
+            sl = _stride_sel(k_done, tt.size, step)
+            T.append(tt[sl]); B.append(Y1[sl]); P.append(Y2[sl])
+            a_t, a_y = minmax_decimate(tt, ln_d, ln_bucket) if ln_bucket > 1 else (tt, ln_d)
+            LT.append(a_t); LN.append(a_y)
+            for j in range((-k_done) % cp_step, tt.size, cp_step):
+                if np.all(np.isfinite(Y1[j])) and np.all(np.isfinite(Y2[j])):
+                    cps.append([float(tt[j]), Y1[j].tolist(), Y2[j].tolist()])
+            x1, x2, t_prev = Y1[-1].copy(), Y2[-1].copy(), float(tt[-1])
+        k_done += tt.size
+        progress.report((t_prev - t_from) / span_all)
+    cat = lambda parts, shape=(0,): np.concatenate(parts) if parts else np.empty(shape)  # noqa: E731
+    Bm, Pm = cat(B, (0, system.dim)), cat(P, (0, system.dim))
+    fin = warn is None and np.all(np.isfinite(x1)) and np.all(np.isfinite(x2))
+    return {
+        "kind": "ode", "variables": system.var_names, "t_start": t_start, "t_end": t_end, "dt": dt, "delta0": delta0,
+        "t": clean(cat(T)), "base": [clean(Bm[:, i]) for i in range(system.dim)],
+        "perturbed": [clean(Pm[:, i]) for i in range(system.dim)],
+        "ln_t": clean(cat(LT)), "ln_distance": clean(cat(LN)),
+        "lambda_estimate": None, "predictability_horizon": fnum(horizon) if horizon is not None else None,
+        "n_points": int(k_done), "decimated": n_total > max_points, "bucket": step,
+        "checkpoints": _thin_checkpoints(cps),
+        "final": [float(t_prev), [float(v) for v in x1], [float(v) for v in x2]] if fin and k_done else None,
+        "warning": warn, "from_t": t_from,
+    }
+
+
+def lyapunov_extend(
+    equations: list[str], params: str, t_total: float, dt: float, resume: dict[str, Any] | None,
+    initial: list[float] | None = None, transient: float = 0.0,
+) -> dict[str, Any]:
+    """Önceki Lyapunov hesabını kaldığı yerden yeni toplam süre T'ye kadar sürdürür.
+    resume yoksa (eski kayıt, Lyapunov kapalıydı) baştan T'ye kadar hesaplar."""
+    system = ChaosSystem(equations, params)
+    if resume is None:
+        ic = [float(v) for v in (initial or [])[: system.dim]]
+        if len(ic) != system.dim:
+            raise ChaosError(f"{system.dim} adet başlangıç koşulu gerekli.")
+        return system.lyapunov_spectrum(ic, t_total, dt, transient)
+    return system.lyapunov_spectrum([0.0] * system.dim, t_total, dt, 0.0, resume=resume)
+
+
 def _merge_params(params: str, override: str) -> str:
     override = (override or "").strip()
     if not override:
@@ -1246,13 +1694,15 @@ def _merge_params(params: str, override: str) -> str:
 
 def poincare_analysis(
     equations: list[str], params: str, initial: list[float], plane_var: str, plane_value: float,
-    direction: int, t_transient: float, t_max: float,
+    direction: int, t_transient: float, t_max: float, from_t: float | None = None,
+    from_state: list[float] | None = None, max_points: int = 20000,
 ) -> dict[str, Any]:
     system = ChaosSystem(equations, params)
     ic = [float(v) for v in initial[: system.dim]]
     if len(ic) != system.dim:
         raise ChaosError(f"{system.dim} adet başlangıç koşulu gerekli.")
-    return system.poincare(ic, plane_var, plane_value, direction, t_transient, t_max)
+    return system.poincare(ic, plane_var, plane_value, direction, t_transient, t_max, max_points=max_points,
+                           from_t=from_t, from_state=from_state)
 
 
 def basin_analysis(
@@ -1285,7 +1735,8 @@ def compare_systems(keys: list[str], quick: bool = True) -> dict[str, Any]:
     from analysis_tools import correlation_dimension, box_counting_dimension, power_spectrum
 
     rows = []
-    for key in keys:
+    for ki, key in enumerate(keys):
+        progress.report(ki / max(1, len(keys)), key)
         p = PRESETS.get(key)
         if p is None:
             continue

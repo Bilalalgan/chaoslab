@@ -324,6 +324,7 @@ textarea.form-control { resize: vertical; }
   display: flex; justify-content: space-between; gap: 12px; align-items: flex-start;
 }
 .alert-lab.warn { background: rgba(251, 191, 36, 0.08); border-color: rgba(251, 191, 36, 0.4); color: var(--warn-text); }
+.alert-lab.info { background: rgba(56, 189, 248, 0.08); border-color: rgba(56, 189, 248, 0.4); color: inherit; }
 .alert-lab button { background: none; border: 0; color: inherit; font-size: 1.1rem; line-height: 1; opacity: .7; }
 
 .foot { font-size: 0.74rem; color: var(--text-faint); text-align: center; padding: 22px 0 6px; }
@@ -357,3 +358,90 @@ textarea.form-control { resize: vertical; }
 .dim-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dim-row .btn-group .btn { min-width: 34px; }
 .dim-input { width: 70px; flex: 0 0 70px; }
+
+/* ------------------------------------------------------------- Veriden tanımlama */
+.drop-zone {
+  display: block; text-align: center; cursor: pointer; padding: 16px 10px;
+  border: 1.5px dashed var(--border-strong); border-radius: var(--radius);
+  font-size: 0.82rem; color: var(--text-dim); transition: border-color .15s, background .15s;
+}
+.drop-zone:hover, .drop-zone.over { border-color: var(--cyan); background: rgba(34, 211, 238, 0.06); color: var(--text); }
+.drop-icon { font-size: 1.5rem; line-height: 1; color: var(--cyan); margin-bottom: 4px; }
+.col-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.col-item {
+  display: flex; align-items: center; gap: 8px; padding: 4px 8px; margin: 0; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 8px; font-size: 0.82rem;
+}
+.col-item.on { border-color: var(--cyan); background: rgba(34, 211, 238, 0.06); }
+.col-item .col-name { flex: 1 1 auto; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.col-item .col-var { color: var(--cyan); font-family: var(--mono); }
+#d-eqs .katex-display { margin: 0.2em 0; text-align: left; }
+#d-eqs .katex { font-size: 1.25em; }
+
+/* ------------------------------------------------------------- Hesap / Çalışmalarım / İşler */
+.top-actions { align-items: center; }
+.acct-area { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.acct-area .btn { white-space: nowrap; }
+.cur-work {
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 0.78rem; color: var(--text); margin-right: 4px;
+}
+.job-badge {
+  position: absolute; top: -6px; right: -6px; min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 999px; background: var(--amber); color: #111; font-size: 0.7rem; font-weight: 700; line-height: 18px;
+}
+body:not(.authed) .need-auth { display: none !important; }
+body.authed .need-guest { display: none !important; }
+.bg-toggle .form-check-label { color: var(--text-dim); }
+
+.lab-modal, .lab-offcanvas { background: var(--panel); color: var(--text); border-color: var(--border); }
+.lab-modal .modal-header, .lab-modal .modal-footer { border-color: var(--border); }
+.lab-modal .form-control, .lab-offcanvas .form-control, .lab-offcanvas .form-select { background: var(--bg-deep); color: var(--text); border-color: var(--border-strong); }
+.lab-offcanvas { width: min(460px, 100vw) !important; }
+.lab-offcanvas .offcanvas-header { border-bottom: 1px solid var(--border); }
+.auth-tabs .nav-link { color: var(--text-dim); padding: 6px 14px; }
+.auth-tabs .nav-link.active { background: linear-gradient(90deg, #0891b2, #7c3aed); color: #fff; }
+.auth-err { min-height: 1.2em; margin-top: 8px; font-size: 0.85rem; color: var(--amber); }
+
+.works-list { display: flex; flex-direction: column; gap: 8px; }
+.work-item {
+  background: var(--bg-deep); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+  border-left: 3px solid var(--cyan);
+}
+.work-item.current { border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(34, 211, 238, .25) inset; }
+.work-item.job.error { border-left-color: var(--red); }
+.work-item.job.done { border-left-color: var(--green); }
+.work-item.job.running, .work-item.job.queued { border-left-color: var(--amber); }
+.work-item.job.cancelled { border-left-color: var(--text-faint); }
+.work-top { display: flex; align-items: center; gap: 8px; }
+.work-title { font-weight: 600; font-size: 0.92rem; overflow-wrap: anywhere; }
+.work-meta { font-size: 0.76rem; color: var(--text-dim); margin-top: 4px; }
+.work-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.kind-badge { font-size: 0.68rem; font-weight: 700; padding: 2px 7px; border-radius: 6px; flex: none; background: rgba(34,211,238,.12); color: var(--cyan); }
+.kind-badge.map { background: rgba(167,139,250,.12); color: var(--violet); }
+.kind-badge.data { background: rgba(251,191,36,.12); color: var(--amber); }
+.st.done { color: var(--green); } .st.error { color: var(--red); } .st.running, .st.queued { color: var(--amber); }
+.lab-progress { height: 14px; margin-top: 8px; background: var(--panel-2); font-size: 0.7rem; }
+.lab-progress .progress-bar { background-color: #0891b2; }
+.job-err { font-size: 0.78rem; color: var(--red); margin-top: 6px; overflow-wrap: anywhere; }
+
+#toast-host { position: fixed; right: 16px; bottom: 16px; z-index: 2000; display: flex; flex-direction: column; gap: 8px; max-width: min(420px, 92vw); }
+.toast-lab {
+  display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-radius: 10px; font-size: 0.86rem;
+  background: var(--panel); color: var(--text); border: 1px solid var(--border-strong); box-shadow: 0 8px 24px rgba(0,0,0,.35);
+  border-left: 3px solid var(--cyan);
+}
+.toast-lab.good { border-left-color: var(--green); }
+.toast-lab.bad { border-left-color: var(--red); }
+.toast-lab > span { flex: 1; }
+.toast-x { border: 0; background: transparent; color: var(--text-dim); font-size: 1.1rem; line-height: 1; }
+
+.range-card .badge-lab.on { background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.4); color: var(--amber); }
+
+@media (max-width: 1280px) { .cur-work { display: none; } }
+@media (max-width: 1100px) { .brand-sub { display: none; } .acct-area .btn { padding: 4px 8px; font-size: 0.78rem; } }
+
+/* uzun teşhis metni KPI kartında kesilmesin */
+#d-kpi-class.small-class { white-space: normal; line-height: 1.25; font-size: 0.8rem; }
+
+.cur-work .unsaved { color: var(--warn-text); font-style: normal; }

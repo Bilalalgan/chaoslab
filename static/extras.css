@@ -1,0 +1,9 @@
+/* ChaosLab – ek özellikler */
+.report-btn { width: auto; padding: 0 10px; gap: 4px; display: inline-flex; align-items: center; font-size: .82rem; }
+.share-banner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding: 8px 16px; background: rgba(167,139,250,.12); border-bottom: 1px solid rgba(167,139,250,.4); font-size: .88rem; }
+.cmpw-table td, .cmpw-table th { vertical-align: top; min-width: 180px; }
+.cmpw-table .cmp-tex { font-size: .85rem; overflow-x: auto; }
+#cmpw-toggle.active { background: var(--cyan); color: #04121a; }
+.work-top .chip { font-size: .7rem; padding: 1px 6px; }
+.cmpw-cb { flex: 0 0 auto; }
