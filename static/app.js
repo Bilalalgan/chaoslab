@@ -238,7 +238,7 @@ function buildView(kind) {
   <section class="kpi-grid">
     <div class="kpi"><div class="kpi-label">${T("kpiDim")}</div><div class="kpi-value" id="${p}-kpi-dim">—</div><div class="kpi-sub" id="${p}-kpi-dim-sub" data-i18n="stateVars"></div></div>
     <div class="kpi"><div class="kpi-label">${T(ode ? "kpiAuto" : "kpiMapType")}</div><div class="kpi-value" id="${p}-kpi-2">—</div><div class="kpi-sub" id="${p}-kpi-2-sub">—</div></div>
-    <div class="kpi"><div class="kpi-label">${ode ? `${T("kpiDiv")} ∇·F` : `${T("kpiDet")} |det J|`}</div><div class="kpi-value" id="${p}-kpi-3">—</div><div class="kpi-sub" id="${p}-kpi-3-sub">—</div></div>
+    <div class="kpi"><div class="kpi-label">${ode ? `${T("kpiDiv")} ∇·F` : `${T("kpiDet")} det J`}</div><div class="kpi-value" id="${p}-kpi-3">—</div><div class="kpi-sub" id="${p}-kpi-3-sub">—</div></div>
     <div class="kpi"><div class="kpi-label">${T("kpiClass")}</div><div class="kpi-value" id="${p}-kpi-class">—</div><div class="kpi-sub" id="${p}-kpi-class-sub" data-i18n="lyapDiag"></div></div>
     <div class="kpi"><div class="kpi-label">${T("kpiDky")}</div><div class="kpi-value" id="${p}-kpi-dky">—</div><div class="kpi-sub" data-tex="D_{KY}"></div></div>
     <div class="kpi"><div class="kpi-label">${T("kpiD2")}</div><div class="kpi-value" id="${p}-kpi-d2">—</div><div class="kpi-sub" id="${p}-kpi-d2-sub" data-tex="D_2 \\;/\\; D_0"></div></div>
@@ -924,7 +924,7 @@ class Lab {
     k3.textContent = trB(dv.class).split(" (")[0];
     k3.title = trB(dv.class);
     k3.className = "kpi-value " + (dv.class.startsWith("Kayıplı") ? "good" : (dv.class.includes("Korunumlu") || dv.class.includes("Koruyan") || dv.class.startsWith("1B")) ? "info" : "warn");
-    const sym = this.ode ? "∇·F" : "|det J|";
+    const sym = this.ode ? "∇·F" : (dv.state_dependent || s.dimension === 1 ? "|det J|" : "det J");
     $(`${P}-kpi-3-sub`).textContent = dv.value !== null && dv.value !== undefined
       ? (dv.state_dependent ? `⟨${sym}⟩ = ${fmt(dv.value)}` : `${sym} = ${fmt(dv.value)}`) : t("stateDependent");
     const l = d.lyapunov;

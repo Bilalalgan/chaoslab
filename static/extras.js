@@ -806,6 +806,42 @@ function texTable(rows, head) {
   return `\\begin{center}\\begin{tabular}{${"l".repeat(1)}${"r".repeat(Math.max(0, n - 1))}}\\hline\n${head ? `${head.map((h) => `\\textbf{${texEsc(h)}}`).join(" & ")} \\\\ \\hline\n` : ""}${rows.map((r) => r.map(texEsc).join(" & ") + " \\\\").join("\n")}\n\\hline\\end{tabular}\\end{center}\n`;
 }
 
+/* KaTeX içeren başlığı metin/LaTeX parçalarına ayırır (textContent MathML + LaTeX + HTML kopyasını birlikte verir) */
+function texParts(el) {
+  const parts = [];
+  const walk = (n) => {
+    if (n.nodeType === 3) { if (n.textContent) parts.push({ text: n.textContent }); return; }
+    if (n.nodeType !== 1) return;
+    let tx = n.getAttribute("data-tex");
+    if (!tx && n.classList.contains("katex")) { const an = n.querySelector("annotation"); tx = an ? an.textContent : ""; }
+    if (tx) { parts.push({ tex: tx.trim() }); return; }
+    n.childNodes.forEach(walk);
+  };
+  walk(el);
+  return trimParts(parts);
+}
+function trimParts(parts) {
+  const out = [];
+  parts.forEach((q) => {
+    if (q.tex !== undefined) { out.push(q); return; }
+    const txt = q.text.replace(/\s+/g, " ");
+    const last = out[out.length - 1];
+    if (last && last.tex === undefined) last.text += txt; else out.push({ text: txt });
+  });
+  if (out.length && out[0].tex === undefined) out[0].text = out[0].text.trimStart();
+  if (out.length && out[out.length - 1].tex === undefined) out[out.length - 1].text = out[out.length - 1].text.trimEnd();
+  return out.filter((q) => q.tex !== undefined || q.text);
+}
+function partsHtml(parts) {
+  return parts.map((q) => {
+    if (q.tex === undefined) return escapeHtml(q.text);
+    try { return katex.renderToString(q.tex, { displayMode: false, throwOnError: false, strict: "ignore" }); } catch (er) { return escapeHtml(q.tex); }
+  }).join("");
+}
+function partsTex(parts) {
+  return parts.map((q) => (q.tex === undefined ? texEsc(q.text) : `$${q.tex}$`)).join("");
+}
+
 /* Etkin görünümden rapor modeli: bölümler (başlık, metin, denklemler, tablolar) + şekiller */
 function collectReport(mode) {
   const lab = labOf(mode);
@@ -857,8 +893,10 @@ function collectReport(mode) {
       if (!gd.data || !gd.data.length || !gd.data.some((tr) => (tr.x && tr.x.length) || (tr.z && tr.z.length) || (tr.y && tr.y.length))) return;
       const head = gd.closest(".card-lab") && gd.closest(".card-lab").querySelector(".card-head");
       const ltitle = gd.layout && gd.layout.title && (gd.layout.title.text || "");
-      const cap = (ltitle ? String(ltitle) : head ? head.textContent : "").replace(/<[^>]+>/g, "").trim();
-      figs.push({ gd, caption: `${tabName}${cap ? ` — ${cap}` : ""}`, is3d: gd.data.some((tr) => /3d/.test(tr.type || "")) });
+      const capParts = ltitle ? [{ text: String(ltitle).replace(/<[^>]+>/g, "") }] : head ? texParts(head) : [];
+      const parts = trimParts([{ text: tabName }, ...(capParts.length ? [{ text: " — " }, ...capParts] : [])]);
+      const caption = parts.map((q) => (q.tex !== undefined ? q.tex : q.text)).join("");
+      figs.push({ gd, caption, parts, is3d: gd.data.some((tr) => /3d/.test(tr.type || "")) });
     });
   });
   return { secs, figs };
@@ -909,7 +947,7 @@ async function buildReport(format, withFigs, name) {
       imgs.forEach((f, i) => {
         const fn = `figs/fig${String(i + 1).padStart(2, "0")}.png`;
         images[fn] = f.url;
-        body += `\\begin{figure}[htbp]\\centering\n\\includegraphics[width=0.95\\linewidth]{${fn}}\n\\caption{${texEsc(f.caption)}}\n\\end{figure}\n`;
+        body += `\\begin{figure}[htbp]\\centering\n\\includegraphics[width=0.95\\linewidth]{${fn}}\n\\caption{${f.parts ? partsTex(f.parts) : texEsc(f.caption)}}\n\\end{figure}\n`;
       });
     }
     files["rapor.tex"] = `% ${t("repGenerated")} — ${date}\n% pdflatex rapor.tex  (veya Overleaf'e yükleyin)\n\\documentclass[11pt,a4paper]{article}\n\\usepackage[utf8]{inputenc}\n\\usepackage[T1]{fontenc}\n\\usepackage{lmodern}\n\\usepackage{amsmath,amssymb}\n\\usepackage{graphicx}\n\\usepackage[margin=2.2cm]{geometry}\n\\usepackage{float}\n\\title{${texEsc(title)}}\n\\author{ChaosLab}\n\\date{${texEsc(date)}}\n\\begin{document}\n\\maketitle\n${body}\n\\end{document}\n`;
@@ -929,7 +967,7 @@ async function buildReport(format, withFigs, name) {
     if (s.text) body += `<p>${escapeHtml(s.text)}</p>`;
     if (s.table && s.table.rows.length) body += htmlTable(s.table.rows, s.table.head && s.table.head.some(Boolean) ? s.table.head : null);
   });
-  if (imgs.length) body += `<h2>${escapeHtml(t("repFigs"))}</h2>` + imgs.map((f, i) => `<figure><img src="${f.url}" alt=""><figcaption>${i + 1}. ${escapeHtml(f.caption)}</figcaption></figure>`).join("");
+  if (imgs.length) body += `<h2>${escapeHtml(t("repFigs"))}</h2>` + imgs.map((f, i) => `<figure><img src="${f.url}" alt=""><figcaption>${i + 1}. ${f.parts ? partsHtml(f.parts) : escapeHtml(f.caption)}</figcaption></figure>`).join("");
   const html = `<!DOCTYPE html><html lang="${I18N.lang}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
 <link rel="stylesheet" href="${format === "pdf" ? katexCss : "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css"}">
 <style>body{font-family:"Segoe UI",system-ui,sans-serif;color:#111;max-width:900px;margin:24px auto;padding:0 20px;line-height:1.45}
